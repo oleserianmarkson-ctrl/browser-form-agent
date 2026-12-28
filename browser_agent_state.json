@@ -1,5 +1,5 @@
 {
-  "index": 1,
+  "index": 2,
   "runs": [
     {
       "timestamp": "2026-12-28T15:52:33.303292+00:00",
@@ -153,17 +153,41 @@
         "artifacts_shots/0_03_before_submit.png"
       ],
       "error": null
+    },
+    {
+      "timestamp": "2026-12-28T20:00:20.072629+00:00",
+      "url": "https://app.survey-pesa.co.ke",
+      "final_url": "https://app.survey-pesa.co.ke/registration",
+      "status": "http_200",
+      "title": "Surveypesa- Surveys for Money |Survey Earn - Survey Pesa | Paid Surveys for Money | Surveys for Cash",
+      "visible_inputs": 4,
+      "questions_answered": 2,
+      "filled": [
+        "email",
+        "username",
+        "password"
+      ],
+      "checked": [],
+      "nav_clicked": "Register (same_url)",
+      "password_generated": false,
+      "selected_survey": null,
+      "skipped_surveys_count": 0,
+      "otp_channel": null,
+      "otp_requested": false,
+      "otp_applied": false,
+      "submit_clicked": true,
+      "submitted": false,
+      "auto_submitted": true,
+      "gated_reason": null,
+      "screenshots": [
+        "artifacts_shots/1_01_loaded.png",
+        "artifacts_shots/1_03_before_submit.png",
+        "artifacts_shots/1_04_after_submit.png"
+      ],
+      "error": null
     }
   ],
-  "pending": {
-    "url": "https://m.geopoll.com",
-    "final_url": "https://m.geopoll.com/Home/LandingPage",
-    "timestamp": "2026-12-28T19:49:22.858870+00:00",
-    "selected_survey": null,
-    "questions_answered": 0,
-    "drafts": [],
-    "reason": "no_real_work"
-  },
+  "pending": {},
   "last_update_id": 303714993,
   "completed_surveys": []
 }
