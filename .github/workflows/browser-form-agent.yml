@@ -263,6 +263,34 @@ jobs:
               raw = f"{(title or '').strip().lower()}|{(href or '').strip().lower()}"
               return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
+          def open_signup_drawer_or_link(page) -> str | None:
+              # Click a visible "Sign Up / Register / Join" link, button, or menu item (handles mobile drawers like GeoPoll)
+              if page.locator("input[type='password']:visible").count() > 0:
+                  return None
+
+              pattern = re.compile(r"^\s*(sign\s*up|register|join(\s+now)?|create\s+account|get\s+started)\s*$", re.I)
+              loose = re.compile(r"sign\s*up|register|join|create\s+account", re.I)
+
+              candidates = [
+                  page.get_by_role("link", name=pattern),
+                  page.get_by_role("button", name=pattern),
+                  page.get_by_role("menuitem", name=pattern),
+                  page.locator("a:visible, button:visible, [role='button']:visible, li:visible").filter(has_text=pattern),
+                  page.get_by_role("link", name=loose),
+                  page.get_by_role("button", name=loose),
+              ]
+              for loc in candidates:
+                  if loc.count() > 0 and loc.first.is_visible():
+                      try:
+                          label = (loc.first.inner_text() or "Sign Up").strip()[:40]
+                          before = page.url
+                          loc.first.click(timeout=6000)
+                          page.wait_for_timeout(2000)
+                          return f"opened:{label} ({'navigated' if page.url != before else 'same_url'})"
+                      except Exception:
+                          continue
+              return None
+
           def discover_surveys(page, completed_keys: set[str]) -> list[dict]:
               items = page.evaluate(
                   """() => {
@@ -277,7 +305,7 @@ jobs:
                           if (!text || text.length > 260) continue;
                           const low = text.toLowerCase();
                           const hasReward = /(kes|ksh|usd|\\$|eur|£|pts|points|reward|payout|bonus|survey|task)/i.test(low);
-                          const isNavNoise = /(privacy|terms|cookie|login|sign in|help|about|contact|menu|home)/i.test(low) && !hasReward;
+                          const isNavNoise = /(privacy|terms|cookie|login|sign in|help|about|contact|menu|home|blog|faq)/i.test(low) && !hasReward;
                           if (!hasReward || isNavNoise) continue;
                           const link = el.tagName === 'A' ? el : el.querySelector('a[href]');
                           const href = link ? (link.getAttribute('href') || '') : '';
@@ -458,13 +486,7 @@ jobs:
               password = creds.get("password") or ""
               username = creds.get("username") or PROFILE["first_name"].lower()
 
-              signup_trigger = page.get_by_role("link", name=re.compile(r"sign up|register|join|create account", re.I))
-              if signup_trigger.count() > 0 and signup_trigger.first.is_visible() and page.locator("input[type='password']:visible").count() == 0:
-                  try:
-                      signup_trigger.first.click(timeout=6000)
-                      page.wait_for_timeout(1500)
-                  except Exception:
-                      pass
+              signup_opened = open_signup_drawer_or_link(page)
 
               email_inputs = page.locator("input[type='email']:visible, input[name*='email' i]:visible")
               if email_inputs.count() > 0:
@@ -494,7 +516,7 @@ jobs:
 
               checked = check_relevant_boxes(page)
 
-              nav_clicked = None
+              nav_clicked = signup_opened
               if filled or checked:
                   for label in ["Sign up", "Register", "Create account", "Join", "Continue", "Next", "Get started"]:
                       btn = page.get_by_role("button", name=re.compile(label, re.I))
@@ -509,7 +531,7 @@ jobs:
 
           def collect_questions_and_draft(page, groq_key: str, url: str) -> list[dict]:
               loc = page.locator("input:visible:not([type='password']):not([type='hidden']), textarea:visible, select:visible")
-              count = min(loc.count(), 10)
+              count = min(loc.count(), 12)
               specs = []
               handles = []
               for i in range(count):
@@ -586,6 +608,7 @@ jobs:
                   "status": "error",
                   "title": "",
                   "visible_inputs": 0,
+                  "questions_answered": 0,
                   "filled": [],
                   "checked": [],
                   "nav_clicked": None,
@@ -675,17 +698,19 @@ jobs:
                       summary["visible_inputs"] = page.locator("input:visible, select:visible, textarea:visible").count()
 
                       drafts = collect_questions_and_draft(page, groq_key, page.url)
-                      shot_draft = take_shot(page, f"{idx}_03_selected_drafted")
+                      filled_drafts = [
+                          d for d in drafts
+                          if d.get("answer") not in ("", "(unchanged)", "(unfillable)", "unchecked")
+                      ]
+                      summary["questions_answered"] = len(filled_drafts)
+
+                      shot_draft = take_shot(page, f"{idx}_03_before_submit")
                       if shot_draft:
                           summary["screenshots"].append(shot_draft)
 
                       submit_btn = page.get_by_role("button", name=re.compile(r"submit|finish|complete|confirm|sign up", re.I))
                       has_submit_btn = submit_btn.count() > 0 and submit_btn.first.is_visible()
 
-                      filled_drafts = [
-                          d for d in drafts
-                          if d.get("answer") not in ("", "(unchanged)", "(unfillable)", "unchecked")
-                      ]
                       has_real_work = bool(
                           (summary["filled"] and has_submit_btn)
                           or (chosen and (filled_drafts or has_submit_btn))
@@ -700,14 +725,18 @@ jobs:
                               "final_url": page.url,
                               "timestamp": now,
                               "selected_survey": chosen,
+                              "questions_answered": summary["questions_answered"],
                               "drafts": drafts,
                               "reason": "gated_no_real_work",
                           }
-                          send_telegram(
-                              token,
-                              chat_id,
-                              f"Gated / Skipped Submit\nURL: {page.url}\nSubmit btn: {has_submit_btn} | Filled drafts: {len(filled_drafts)} | Selected: {bool(chosen)}",
+                          skip_summary = (
+                              f"Run Summary (Skipped Submit)\n"
+                              f"URL: {page.url}\n"
+                              f"Found: {chosen['title'][:70] if chosen else 'No survey/form found'}\n"
+                              f"Questions answered: {summary['questions_answered']} | Checked: {len(summary['checked'])}\n"
+                              f"Signup nav: {summary['nav_clicked'] or 'None'} | Submit btn: {has_submit_btn}"
                           )
+                          send_telegram(token, chat_id, skip_summary)
                           send_telegram_photo(token, chat_id, shot_draft or shot_initial, f"Captured view: {page.url}")
                       else:
                           chosen_line = (
@@ -715,7 +744,7 @@ jobs:
                               if chosen
                               else "Signup/form only"
                           )
-                          preview_lines = "\n".join(f"- {d['question']}: {d['answer']}" for d in drafts[:6]) or "- Signup/check fields only"
+                          preview_lines = "\n".join(f"- {d['question']}: {d['answer']}" for d in filled_drafts[:6]) or "- Signup/check fields only"
                           timeout_note = (
                               "No reply = AUTO-SUBMIT (gated)."
                               if can_auto_submit
@@ -724,8 +753,9 @@ jobs:
                           approval_text = (
                               f"FINAL SUBMISSION APPROVAL REQUIRED\n"
                               f"URL: {page.url}\n"
-                              f"Selected task: {chosen_line}\n"
-                              f"Nav: {summary['nav_clicked'] or 'None'} | Checked: {len(summary['checked'])}\n"
+                              f"Found: {chosen_line}\n"
+                              f"Questions answered: {summary['questions_answered']} | Checked: {len(summary['checked'])}\n"
+                              f"Signup nav: {summary['nav_clicked'] or 'None'}\n"
                               f"Drafted:\n{preview_lines}\n\n"
                               f"Tap YES or NO within 2 minutes. {timeout_note}"
                           )
@@ -734,7 +764,7 @@ jobs:
                               {"text": "NO - Hold", "callback_data": "approve_no"},
                           ]]
                           send_telegram(token, chat_id, approval_text, buttons=buttons)
-                          send_telegram_photo(token, chat_id, shot_draft or shot_initial, f"Selected task preview: {page.url}")
+                          send_telegram_photo(token, chat_id, shot_draft or shot_initial, f"Before submit: {page.url}")
                           decision = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
 
                           if decision["approved"] is False or (decision["approved"] is None and not can_auto_submit):
@@ -745,6 +775,7 @@ jobs:
                                   "final_url": page.url,
                                   "timestamp": now,
                                   "selected_survey": chosen,
+                                  "questions_answered": summary["questions_answered"],
                                   "drafts": drafts,
                                   "reason": reason,
                               }
@@ -778,7 +809,11 @@ jobs:
 
                               mode = "Auto-submitted (2-min timeout)" if auto_submit else "Submitted (approved)"
                               verified = "verified" if summary["submitted"] else "clicked_unverified"
-                              send_telegram(token, chat_id, f"{mode} [{verified}]: {page.url}")
+                              send_telegram(
+                                  token,
+                                  chat_id,
+                                  f"{mode} [{verified}]\nURL: {page.url}\nQuestions answered: {summary['questions_answered']}",
+                              )
                               send_telegram_photo(token, chat_id, shot_after, f"After submit: {page.url}")
 
                       browser.close()
