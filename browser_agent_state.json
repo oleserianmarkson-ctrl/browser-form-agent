@@ -1,5 +1,5 @@
 {
-  "index": 2,
+  "index": 0,
   "runs": [
     {
       "timestamp": "2026-12-28T15:52:33.303292+00:00",
@@ -93,9 +93,60 @@
         "artifacts_shots/1_04_after_submit.png"
       ],
       "error": null
+    },
+    {
+      "timestamp": "2026-12-28T19:38:48.959015+00:00",
+      "url": "https://www.triaba.com/ke/Join",
+      "final_url": "https://mytriaba.blogspot.com/2024/04/new-survey-panels_5.html?m=1",
+      "status": "http_200",
+      "title": "Join Triaba Kenya. Sign up today and answer paid surveys",
+      "visible_inputs": 1,
+      "questions_answered": 1,
+      "filled": [],
+      "checked": [],
+      "nav_clicked": null,
+      "password_generated": false,
+      "selected_survey": {
+        "key": "16ffef8488f87cf2",
+        "title": "New survey panels in Mozambique, Lesotho, Libya, Malawi, Palestine, Slovenia, South Korea, Sierra Leone ,Sudan Taiwan Thailand",
+        "href": "https://mytriaba.blogspot.com/2024/04/new-survey-panels_5.html",
+        "heuristic_score": 0.0,
+        "reason": "Heuristic highest-rate fallback"
+      },
+      "skipped_surveys_count": 1,
+      "otp_requested": false,
+      "otp_applied": false,
+      "submit_clicked": false,
+      "submitted": false,
+      "auto_submitted": false,
+      "gated_reason": "timeout_gated_hold",
+      "screenshots": [
+        "artifacts_shots/2_01_loaded.png",
+        "artifacts_shots/2_03_before_submit.png"
+      ],
+      "error": null
     }
   ],
-  "pending": {},
+  "pending": {
+    "url": "https://www.triaba.com/ke/Join",
+    "final_url": "https://mytriaba.blogspot.com/p/africa.html?m=1",
+    "timestamp": "2026-12-28T19:38:48.959015+00:00",
+    "selected_survey": {
+      "key": "16ffef8488f87cf2",
+      "title": "New survey panels in Mozambique, Lesotho, Libya, Malawi, Palestine, Slovenia, South Korea, Sierra Leone ,Sudan Taiwan Thailand",
+      "href": "https://mytriaba.blogspot.com/2024/04/new-survey-panels_5.html",
+      "heuristic_score": 0.0,
+      "reason": "Heuristic highest-rate fallback"
+    },
+    "questions_answered": 1,
+    "drafts": [
+      {
+        "question": "PageList1_select",
+        "answer": "https://mytriaba.blogspot.com/p/africa.html?m=1"
+      }
+    ],
+    "reason": "timeout_gated_hold"
+  },
   "last_update_id": 303714993,
   "completed_surveys": []
 }
