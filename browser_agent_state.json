@@ -1,0 +1,15 @@
+{
+  "index": 1,
+  "runs": [
+    {
+      "timestamp": "2026-12-28T15:52:33.303292+00:00",
+      "url": "https://m.geopoll.com",
+      "status": "http_200",
+      "title": "",
+      "inputs_found": 3,
+      "has_creds": true,
+      "groq_configured": true,
+      "error": null
+    }
+  ]
+}
