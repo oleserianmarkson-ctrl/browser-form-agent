@@ -77,6 +77,11 @@ jobs:
               re.I,
           )
 
+          ALREADY_EXISTS_RE = re.compile(
+              r"(email\s+already\s+exists|already\s+registered|account\s+already\s+exists|user\s+already\s+exists)",
+              re.I,
+          )
+
           PROFILE = {
               "name": "Markson Oleserian",
               "first_name": "Markson",
@@ -492,6 +497,60 @@ jobs:
                       continue
               return None
 
+          def detect_account_exists(page) -> bool:
+              try:
+                  body_text = (page.locator("body").inner_text() or "").strip()
+                  return bool(ALREADY_EXISTS_RE.search(body_text))
+              except Exception:
+                  return False
+
+          def attempt_login(page, creds: dict, target_url: str) -> tuple[object, str | None]:
+              email = (creds.get("email") or PROFILE["email"]).strip()
+              password = (creds.get("password") or "").strip()
+              if not password:
+                  return page, "login_skipped:no_password_in_creds"
+
+              login_link = page.locator("a:visible, button:visible").filter(
+                  has_text=re.compile(r"^\s*(log\s*in|sign\s*in|login)\s*$", re.I)
+              )
+              if login_link.count() > 0:
+                  try:
+                      page, _ = _click_with_popup_guard(page, login_link.first, target_url)
+                      _wait_for_auth_form(page, timeout_ms=4000)
+                  except Exception:
+                      pass
+              else:
+                  origin = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
+                  for path in ("/login", "/signin", "/sign-in", "/account/login"):
+                      try:
+                          resp = page.goto(urljoin(origin, path), wait_until="domcontentloaded")
+                          page.wait_for_timeout(1200)
+                          if resp and resp.status < 400 and is_same_or_subdomain(page.url, target_url):
+                              if _has_auth_inputs(page):
+                                  break
+                      except Exception:
+                          continue
+
+              email_inputs = page.locator(
+                  "input[type='email']:visible, input[name*='email' i]:visible, input[name*='user' i]:visible"
+              )
+              if email_inputs.count() > 0:
+                  email_inputs.first.fill(email)
+
+              pass_inputs = page.locator("input[type='password']:visible")
+              if pass_inputs.count() > 0:
+                  pass_inputs.first.fill(password)
+
+              for label in ["Log in", "Sign in", "Login", "Continue", "Submit"]:
+                  btn = page.get_by_role("button", name=re.compile(rf"^\s*{label}\s*$", re.I))
+                  if btn.count() > 0 and btn.first.is_visible():
+                      page, moved = _click_with_popup_guard(page, btn.first, target_url)
+                      page.wait_for_timeout(1800)
+                      route = navigate_to_surveys_after_signup(page, target_url)
+                      return page, f"login:{label} ({'navigated' if moved else 'same_url'}){f' -> {route}' if route else ''}"
+
+              return page, "login_form_filled_no_btn"
+
           def discover_surveys(page, completed_keys: set[str], target_url: str) -> list[dict]:
               items = page.evaluate(
                   """() => {
@@ -770,6 +829,10 @@ jobs:
                           submitted_signup = moved
                           nav_clicked = f"{label} ({'navigated' if moved else 'same_url'})"
                           break
+
+              if submitted_signup and detect_account_exists(page):
+                  page, login_note = attempt_login(page, creds, target_url)
+                  nav_clicked = f"{nav_clicked} -> {login_note}" if nav_clicked else login_note
 
               post_signup_route = None
               if submitted_signup or (not _has_auth_inputs(page) and signup_opened):
