@@ -1,5 +1,5 @@
 {
-  "index": 2,
+  "index": 0,
   "runs": [
     {
       "timestamp": "2026-12-28T15:52:33.303292+00:00",
@@ -23,6 +23,20 @@
       "otp_applied": false,
       "submitted": false,
       "auto_submitted": false,
+      "error": null
+    },
+    {
+      "timestamp": "2026-12-28T18:30:07.472481+00:00",
+      "url": "https://www.triaba.com/ke/Join",
+      "status": "http_200",
+      "title": "Join Triaba Kenya. Sign up today and answer paid surveys",
+      "filled": [],
+      "checked": [],
+      "nav_clicked": null,
+      "otp_requested": false,
+      "otp_applied": false,
+      "submitted": false,
+      "auto_submitted": true,
       "error": null
     }
   ],
