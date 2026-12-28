@@ -40,7 +40,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
       - name: Install dependencies
         run: |
@@ -81,7 +80,6 @@ jobs:
           import datetime
           import json
           import os
-          import re
           import urllib.parse
           import urllib.request
           from playwright.sync_api import sync_playwright
@@ -288,7 +286,6 @@ jobs:
 
           def check_boxes_and_radios(page, profile):
               checked = 0
-              # Required/consent checkboxes first
               checkboxes = page.locator("input[type='checkbox']")
               for i in range(min(checkboxes.count(), 40)):
                   cb = checkboxes.nth(i)
@@ -312,7 +309,6 @@ jobs:
                   except Exception:
                       continue
 
-              # Radio groups: pick first non-negative/reasonable option per name
               radios = page.locator("input[type='radio']")
               seen_groups = set()
               for i in range(min(radios.count(), 60)):
@@ -331,7 +327,6 @@ jobs:
                   except Exception:
                       continue
 
-              # Select dropdowns: pick postal/country/gender/year defaults when empty
               selects = page.locator("select")
               for i in range(min(selects.count(), 25)):
                   s = selects.nth(i)
