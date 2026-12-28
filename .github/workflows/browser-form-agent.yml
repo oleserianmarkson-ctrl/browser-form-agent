@@ -59,6 +59,24 @@ jobs:
               "https://www.triaba.com/ke/Join",
           ]
 
+          BLOCKED_DOMAINS = (
+              "blogspot.",
+              "wordpress.",
+              "medium.com",
+              "sites.google.com",
+              "facebook.com",
+              "instagram.com",
+              "tiktok.com",
+              "youtube.com",
+              "x.com",
+              "twitter.com",
+          )
+
+          WIDGET_NOISE_RE = re.compile(
+              r"(pagelist|archive|label|blog|feed|search|nav|menu|header|footer|cookie|language|locale)",
+              re.I,
+          )
+
           PROFILE = {
               "name": "Markson Oleserian",
               "first_name": "Markson",
@@ -107,10 +125,21 @@ jobs:
                   print(f"Warning: invalid SIGNUP_CREDENTIALS_JSON: {exc}", file=sys.stderr)
                   return {}
 
-          def get_site_creds(url: str, creds_map: dict) -> dict:
+          def normalize_host(url: str) -> str:
               host = (urlparse(url).hostname or "").lower()
-              if host.startswith("www."):
-                  host = host[4:]
+              return host[4:] if host.startswith("www.") else host
+
+          def is_same_or_subdomain(candidate_url: str, target_url: str) -> bool:
+              cand_host = normalize_host(candidate_url)
+              target_host = normalize_host(target_url)
+              if not cand_host or not target_host:
+                  return False
+              if any(b in cand_host for b in BLOCKED_DOMAINS):
+                  return False
+              return cand_host == target_host or cand_host.endswith("." + target_host) or target_host.endswith("." + cand_host)
+
+          def get_site_creds(url: str, creds_map: dict) -> dict:
+              host = normalize_host(url)
               if host in creds_map:
                   return creds_map[host]
               for domain, entry in creds_map.items():
@@ -311,7 +340,7 @@ jobs:
               raw = f"{(title or '').strip().lower()}|{(href or '').strip().lower()}"
               return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
-          def open_signup_drawer_or_link(page) -> str | None:
+          def open_signup_drawer_or_link(page, target_url: str) -> str | None:
               if page.locator("input[type='password']:visible").count() > 0:
                   return None
 
@@ -329,16 +358,24 @@ jobs:
               for loc in candidates:
                   if loc.count() > 0 and loc.first.is_visible():
                       try:
+                          href = loc.first.get_attribute("href") or ""
+                          if href:
+                              resolved = urljoin(page.url, href)
+                              if not is_same_or_subdomain(resolved, target_url):
+                                  continue
                           label = (loc.first.inner_text() or "Sign Up").strip()[:40]
                           before = page.url
                           loc.first.click(timeout=6000)
                           page.wait_for_timeout(2000)
+                          if not is_same_or_subdomain(page.url, target_url):
+                              page.goto(target_url, wait_until="domcontentloaded")
+                              continue
                           return f"opened:{label} ({'navigated' if page.url != before else 'same_url'})"
                       except Exception:
                           continue
               return None
 
-          def discover_surveys(page, completed_keys: set[str]) -> list[dict]:
+          def discover_surveys(page, completed_keys: set[str], target_url: str) -> list[dict]:
               items = page.evaluate(
                   """() => {
                       const out = [];
@@ -352,7 +389,7 @@ jobs:
                           if (!text || text.length > 260) continue;
                           const low = text.toLowerCase();
                           const hasReward = /(kes|ksh|usd|\\$|eur|£|pts|points|reward|payout|bonus|survey|task)/i.test(low);
-                          const isNavNoise = /(privacy|terms|cookie|login|sign in|help|about|contact|menu|home|blog|faq)/i.test(low) && !hasReward;
+                          const isNavNoise = /(privacy|terms|cookie|login|sign in|help|about|contact|menu|home|blog|faq|panel|africa|mozambique|lesotho)/i.test(low) && !hasReward;
                           if (!hasReward || isNavNoise) continue;
                           const link = el.tagName === 'A' ? el : el.querySelector('a[href]');
                           const href = link ? (link.getAttribute('href') || '') : '';
@@ -372,7 +409,10 @@ jobs:
               candidates = []
               base_url = page.url
               for it in items or []:
-                  href = urljoin(base_url, it.get("href") or "")
+                  raw_href = (it.get("href") or "").strip()
+                  href = urljoin(base_url, raw_href) if raw_href else ""
+                  if href and not is_same_or_subdomain(href, target_url):
+                      continue
                   key = survey_key(it.get("text", ""), href)
                   if key in completed_keys:
                       continue
@@ -472,32 +512,43 @@ jobs:
                   loc.nth(i).fill(digits[i])
               return True
 
-          def get_field_label(el, index: int) -> str:
+          def get_field_meta(el, index: int) -> tuple[str, str]:
               try:
-                  label = el.evaluate(
+                  meta = el.evaluate(
                       """e => {
+                          let label = '';
                           if (e.id) {
                               const lbl = document.querySelector(`label[for="${CSS.escape(e.id)}"]`);
-                              if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+                              if (lbl && lbl.innerText.trim()) label = lbl.innerText.trim();
                           }
-                          const parentLbl = e.closest('label');
-                          if (parentLbl && parentLbl.innerText.trim()) return parentLbl.innerText.trim();
-                          return e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.name || e.id || '';
+                          if (!label) {
+                              const parentLbl = e.closest('label');
+                              if (parentLbl && parentLbl.innerText.trim()) label = parentLbl.innerText.trim();
+                          }
+                          if (!label) {
+                              label = e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.name || e.id || '';
+                          }
+                          const ident = [e.id || '', e.name || '', e.className || ''].join(' ');
+                          return { label, ident };
                       }"""
                   )
-                  label = re.sub(r"\s+", " ", (label or "").strip())[:120]
-                  if label:
-                      return label
+                  label = re.sub(r"\s+", " ", (meta.get("label") or "").strip())[:120]
+                  ident = (meta.get("ident") or "").strip()
+                  return (label or f"Field {index + 1}"), ident
               except Exception:
-                  pass
-              return f"Field {index + 1}"
+                  return f"Field {index + 1}", ""
+
+          def is_widget_noise(label: str, ident: str) -> bool:
+              return bool(WIDGET_NOISE_RE.search(f"{label} {ident}"))
 
           def check_relevant_boxes(page) -> list[str]:
               checked = []
               boxes = page.locator("input[type='checkbox']:visible")
               for i in range(min(boxes.count(), 12)):
                   box = boxes.nth(i)
-                  label = get_field_label(box, i)
+                  label, ident = get_field_meta(box, i)
+                  if is_widget_noise(label, ident):
+                      continue
                   low = label.lower()
                   if any(bad in low for bad in ["unsubscribe", "opt out", "opt-out", "do not sell", "do not share"]):
                       continue
@@ -513,7 +564,7 @@ jobs:
               for i in range(min(radios.count(), 24)):
                   r = radios.nth(i)
                   grp = (r.get_attribute("name") or f"radio_{i}").strip()
-                  if grp in seen_groups:
+                  if grp in seen_groups or WIDGET_NOISE_RE.search(grp):
                       continue
                   seen_groups.add(grp)
                   try:
@@ -527,13 +578,13 @@ jobs:
                       pass
               return checked
 
-          def enforce_signup_and_nav(page, creds: dict) -> dict:
+          def enforce_signup_and_nav(page, creds: dict, target_url: str) -> dict:
               filled = []
               email = creds.get("email") or PROFILE["email"]
               raw_user = creds.get("username") or f"{PROFILE['first_name']}_{PROFILE['last_name']}"
               clean_user = re.sub(r"[^a-z0-9_]", "", raw_user.lower())[:20] or "markson_ke"
 
-              signup_opened = open_signup_drawer_or_link(page)
+              signup_opened = open_signup_drawer_or_link(page, target_url)
 
               email_inputs = page.locator("input[type='email']:visible, input[name*='email' i]:visible")
               if email_inputs.count() > 0:
@@ -577,7 +628,11 @@ jobs:
                           before_url = page.url
                           btn.first.click(timeout=8000)
                           page.wait_for_timeout(2500)
-                          nav_clicked = f"{label} ({'navigated' if page.url != before_url else 'same_url'})"
+                          if not is_same_or_subdomain(page.url, target_url):
+                              page.goto(target_url, wait_until="domcontentloaded")
+                              nav_clicked = f"{label} (reverted_off_host)"
+                          else:
+                              nav_clicked = f"{label} ({'navigated' if page.url != before_url else 'same_url'})"
                           break
 
               return {
@@ -588,6 +643,14 @@ jobs:
               }
 
           def collect_questions_and_draft(page, groq_key: str, url: str) -> list[dict]:
+              has_form_context = bool(
+                  page.locator("form").count() > 0
+                  or page.locator("textarea:visible").count() > 0
+                  or page.locator("input[type='password']:visible, input[type='email']:visible, input[type='tel']:visible").count() > 0
+              )
+              if not has_form_context:
+                  return []
+
               loc = page.locator("input:visible:not([type='password']):not([type='hidden']), textarea:visible, select:visible")
               count = min(loc.count(), 12)
               specs = []
@@ -596,7 +659,9 @@ jobs:
                   el = loc.nth(i)
                   tag = el.evaluate("e => e.tagName.toLowerCase()")
                   itype = (el.get_attribute("type") or "").lower()
-                  label = get_field_label(el, i)
+                  label, ident = get_field_meta(el, i)
+                  if is_widget_noise(label, ident):
+                      continue
                   options = []
                   if tag == "select":
                       opts = el.locator("option")
@@ -606,13 +671,15 @@ jobs:
                           if val or txt:
                               options.append(val or txt)
                   specs.append({"label": label, "type": itype or tag, "options": options})
-                  handles.append((el, tag, itype))
+                  handles.append((el, tag, itype, label))
+
+              if not specs:
+                  return []
 
               answers = generate_groq_answers(groq_key, specs, url)
               drafts = []
-              for i, (el, tag, itype) in enumerate(handles):
+              for i, (el, tag, itype, label) in enumerate(handles):
                   ans = answers[i] if i < len(answers) else PROFILE["name"]
-                  label = specs[i]["label"]
                   if tag == "select":
                       opts = specs[i]["options"]
                       chosen = ""
@@ -628,17 +695,17 @@ jobs:
                                   break
                               except Exception:
                                   continue
-                      drafts.append({"question": label, "answer": chosen or "(unchanged)"})
+                      drafts.append({"question": label, "answer": chosen or "(unchanged)", "kind": "select"})
                   elif itype in ("checkbox", "radio"):
-                      drafts.append({"question": label, "answer": "checked" if el.is_checked() else "unchecked"})
+                      drafts.append({"question": label, "answer": "checked" if el.is_checked() else "unchecked", "kind": itype})
                   else:
                       try:
                           if not (el.input_value() or "").strip():
                               el.fill(ans[:300])
                           val = (el.input_value() or "").strip()
-                          drafts.append({"question": label, "answer": val[:120] if val else "(unchanged)"})
+                          drafts.append({"question": label, "answer": val[:120] if val else "(unchanged)", "kind": itype or tag})
                       except Exception:
-                          drafts.append({"question": label, "answer": "(unfillable)"})
+                          drafts.append({"question": label, "answer": "(unfillable)", "kind": itype or tag})
               return drafts
 
           def main() -> int:
@@ -711,7 +778,7 @@ jobs:
                       if shot_initial:
                           summary["screenshots"].append(shot_initial)
 
-                      signup_info = enforce_signup_and_nav(page, creds)
+                      signup_info = enforce_signup_and_nav(page, creds, url)
                       summary["filled"] = signup_info["filled"]
                       summary["checked"] = signup_info["checked"]
                       summary["nav_clicked"] = signup_info["nav_clicked"]
@@ -734,12 +801,12 @@ jobs:
                               summary["otp_applied"] = fill_otp(page, reply["otp"])
                               page.wait_for_timeout(2000)
 
-                      candidates = discover_surveys(page, completed_keys)
+                      candidates = discover_surveys(page, completed_keys, url)
                       chosen = pick_highest_rate_survey(groq_key, candidates, page.url)
                       if chosen:
                           summary["selected_survey"] = chosen
                           summary["skipped_surveys_count"] = max(0, len(candidates) - 1)
-                          if chosen.get("href") and chosen["href"] != page.url:
+                          if chosen.get("href") and chosen["href"] != page.url and is_same_or_subdomain(chosen["href"], url):
                               try:
                                   page.goto(chosen["href"], wait_until="domcontentloaded")
                                   page.wait_for_timeout(2000)
@@ -762,6 +829,7 @@ jobs:
                           d for d in drafts
                           if d.get("answer") not in ("", "(unchanged)", "(unfillable)", "unchecked")
                       ]
+                      non_select_drafts = [d for d in filled_drafts if d.get("kind") != "select"]
                       summary["questions_answered"] = len(filled_drafts)
 
                       shot_draft = take_shot(page, f"{idx}_03_before_submit")
@@ -770,16 +838,21 @@ jobs:
 
                       submit_btn = page.get_by_role("button", name=re.compile(r"submit|finish|complete|confirm|sign up", re.I))
                       has_submit_btn = submit_btn.count() > 0 and submit_btn.first.is_visible()
+                      on_target_host = is_same_or_subdomain(page.url, url)
 
                       has_real_work = bool(
-                          (summary["filled"] and has_submit_btn)
-                          or (chosen and (filled_drafts or has_submit_btn))
-                          or (len(filled_drafts) >= 2 and has_submit_btn)
+                          on_target_host
+                          and (
+                              (summary["filled"] and has_submit_btn)
+                              or (chosen and (non_select_drafts or has_submit_btn))
+                              or (len(non_select_drafts) >= 2 and has_submit_btn)
+                              or summary["otp_applied"]
+                          )
                       )
-                      can_auto_submit = bool(has_submit_btn and (filled_drafts or summary["otp_applied"]))
+                      can_auto_submit = bool(on_target_host and has_submit_btn and (non_select_drafts or summary["otp_applied"]))
 
                       if not has_real_work:
-                          summary["gated_reason"] = "no_real_work"
+                          summary["gated_reason"] = "off_host_or_no_real_work" if not on_target_host else "no_real_work"
                           state["pending"] = {
                               "url": url,
                               "final_url": page.url,
@@ -787,14 +860,15 @@ jobs:
                               "selected_survey": chosen,
                               "questions_answered": summary["questions_answered"],
                               "drafts": drafts,
-                              "reason": "gated_no_real_work",
+                              "reason": summary["gated_reason"],
                           }
                           skip_summary = (
                               f"Run Summary (Skipped Submit)\n"
                               f"URL: {page.url}\n"
                               f"Found: {chosen['title'][:70] if chosen else 'No survey/form found'}\n"
                               f"Questions answered: {summary['questions_answered']} | Checked: {len(summary['checked'])}\n"
-                              f"Signup nav: {summary['nav_clicked'] or 'None'} | Submit btn: {has_submit_btn}"
+                              f"Signup nav: {summary['nav_clicked'] or 'None'} | Submit btn: {has_submit_btn}\n"
+                              f"Gate: {summary['gated_reason']}"
                           )
                           send_telegram(token, chat_id, skip_summary)
                           send_telegram_photo(token, chat_id, shot_draft or shot_initial, f"Captured view: {page.url}")
