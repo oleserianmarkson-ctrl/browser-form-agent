@@ -5,1439 +5,527 @@ on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
+    inputs:
+      target_url:
+        description: "Optional override URL (blank uses state rotation)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Skip final submit click (true/false)"
+        required: false
+        default: "false"
 
 permissions:
   contents: write
 
-concurrency:
-  group: browser-form-agent-run
-  cancel-in-progress: false
-
 jobs:
-  run-browser-agent:
+  run-agent:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    env:
+      TARGETS_JSON: '["https://app.survey-pesa.co.ke/registration", "https://www.triaba.com/ke/Join"]'
+      ACTIVE_TARGETS_JSON: '["https://www.triaba.com/ke/Join"]'
+      STATE_FILE: "browser_agent_state.json"
+      SIGNUP_CREDENTIALS_JSON: ${{ secrets.SIGNUP_CREDENTIALS_JSON }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      PROFILE_JSON: '{"full_name":"Markson Oleserian","email":"oleserianmarkson@gmail.com","username":"markson_oleserian","phone":"140270919","country_code":"+254","gender":"Male","birth_year":"2004","birth_month":"1","birth_day":"1","postal_code":"50203","city":"Kapsokwony","county":"Bungoma","country":"Kenya","education":"Secondary / Form 4 (KCSE 8-4-4)","employment":"Student / Part-time Digital Creator","interests":["technology","software development","finance","agriculture","education"]}'
+      DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+      OVERRIDE_URL: ${{ github.event.inputs.target_url || '' }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Set up Python
+      - name: Set up Python & Playwright
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests playwright
-          python -m playwright install --with-deps chromium
+          pip install playwright pillow
+          python -m playwright install chromium
+          python -m playwright install-deps chromium
 
-      - name: Install Xvfb for headful fallback
+      - name: Ensure state file exists
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb
+          python - <<'EOF'
+          import json, os
+          path = os.environ["STATE_FILE"]
+          default_state = {
+              "index": 1,
+              "registered_domains": ["triaba.com"],
+              "completed_surveys": [],
+              "last_run": None
+          }
+          if not os.path.exists(path):
+              with open(path, "w", encoding="utf-8") as f:
+                  json.dump(default_state, f, indent=2)
+          else:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              data.setdefault("index", 1)
+              data.setdefault("registered_domains", ["triaba.com"])
+              if "triaba.com" not in data["registered_domains"]:
+                  data["registered_domains"].append("triaba.com")
+              data.setdefault("completed_surveys", [])
+              with open(path, "w", encoding="utf-8") as f:
+                  json.dump(data, f, indent=2)
+          EOF
 
-      - name: Write agent script
+      - name: Write browser_agent.py
         run: |
           cat <<'EOF' > browser_agent.py
-          import hashlib
+          import datetime
           import json
           import os
           import re
-          import secrets
-          import string
-          import sys
-          import time
-          from datetime import datetime, timezone
-          from urllib.parse import urljoin, urlparse
-          import requests
+          import urllib.parse
+          import urllib.request
           from playwright.sync_api import sync_playwright
 
-          STATE_FILE = "browser_agent_state.json"
-          SHOT_DIR = "artifacts_shots"
-          TARGETS = [
-              "https://app.survey-pesa.co.ke",
-              "https://www.triaba.com/ke/Join",
-          ]
-
-          BLOCKED_DOMAINS = (
-              "blogspot.",
-              "wordpress.",
-              "medium.com",
-              "sites.google.com",
-              "facebook.com",
-              "instagram.com",
-              "tiktok.com",
-              "youtube.com",
-              "x.com",
-              "twitter.com",
-          )
-
-          WIDGET_NOISE_RE = re.compile(
-              r"(pagelist|archive|label|blog|feed|search|nav|menu|header|footer|cookie|language|locale)",
-              re.I,
-          )
-
-          ALREADY_EXISTS_RE = re.compile(
-              r"(email\s+already\s+exists|already\s+registered|account\s+already\s+exists|"
-              r"user\s+already\s+exists|already\s+in\s+use|email\s+is\s+taken|already\s+exists)",
-              re.I,
-          )
-
-          HEADLESS_BLOCK_RE = re.compile(
-              r"(access\s+denied|bot\s+detection|automated\s+access|verify\s+you\s+are\s+human|"
-              r"checking\s+your\s+browser|cloudflare|ddos-guard|recaptcha|hcaptcha|turnstile|captcha)",
-              re.I,
-          )
-
           SITE_HINTS = {
-              "survey-pesa.co.ke": {
-                  "register_paths": ("/registration", "/register", "/signup"),
-                  "login_paths": ("/login", "/signin", "/sign-in"),
-              },
               "triaba.com": {
-                  "register_paths": ("/ke/Join", "/Join"),
-                  "login_paths": ("/ke/Login", "/Login", "/login"),
+                  "login_paths": ["/ke/Log-in", "/ke/Login", "/Log-in", "/Login"],
+                  "join_paths": ["/ke/Join", "/Join"],
+              },
+              "survey-pesa.co.ke": {
+                  "login_paths": ["/login"],
+                  "join_paths": ["/registration"],
               },
           }
 
-          PROFILE = {
-              "name": "Markson Oleserian",
-              "first_name": "Markson",
-              "last_name": "Oleserian",
-              "email": "oleserianmarkson@gmail.com",
-              "phone": "+254140270919",
-              "location": "Kopsiro / Kapsogom, Bungoma County, Kenya",
-              "focus": ["assistive technology", "medicine", "history"],
-          }
-
-          def load_state() -> dict:
-              if os.path.exists(STATE_FILE):
-                  try:
-                      with open(STATE_FILE, "r", encoding="utf-8") as f:
-                          data = json.load(f)
-                          if isinstance(data, dict):
-                              data.setdefault("index", 0)
-                              data.setdefault("runs", [])
-                              data.setdefault("pending", {})
-                              data.setdefault("completed_surveys", [])
-                              data.setdefault("registered_domains", [])
-                              data.setdefault("last_update_id", 0)
-                              return data
-                  except Exception as exc:
-                      print(f"Warning: failed to parse {STATE_FILE}: {exc}", file=sys.stderr)
-              return {
-                  "index": 0,
-                  "runs": [],
-                  "pending": {},
-                  "completed_surveys": [],
-                  "registered_domains": [],
-                  "last_update_id": 0,
-              }
-
-          def save_state(state: dict) -> None:
-              with open(STATE_FILE, "w", encoding="utf-8") as f:
-                  json.dump(state, f, indent=2)
-                  f.write("\n")
-
-          def load_creds() -> dict:
-              raw = os.environ.get("SIGNUP_CREDENTIALS_JSON", "").strip()
+          def load_json_env(name, fallback):
+              raw = os.environ.get(name, "").strip()
               if not raw:
-                  return {}
+                  return fallback
               try:
-                  parsed = json.loads(raw)
-                  return parsed if isinstance(parsed, dict) else {}
-              except Exception as exc:
-                  print(f"Warning: invalid SIGNUP_CREDENTIALS_JSON: {exc}", file=sys.stderr)
-                  return {}
+                  return json.loads(raw)
+              except Exception:
+                  return fallback
 
-          def normalize_host(url: str) -> str:
-              host = (urlparse(url).hostname or "").lower()
+          def domain_of(url):
+              host = urllib.parse.urlparse(url).netloc.lower()
               return host[4:] if host.startswith("www.") else host
 
-          def is_same_or_subdomain(candidate_url: str, target_url: str) -> bool:
-              cand_host = normalize_host(candidate_url)
-              target_host = normalize_host(target_url)
-              if not cand_host or not target_host:
-                  return False
-              if any(b in cand_host for b in BLOCKED_DOMAINS):
-                  return False
-              return (
-                  cand_host == target_host
-                  or cand_host.endswith("." + target_host)
-                  or target_host.endswith("." + cand_host)
-              )
-
-          def get_site_creds(url: str, creds_map: dict) -> dict:
-              host = normalize_host(url)
-              if host in creds_map and isinstance(creds_map[host], dict):
-                  return creds_map[host]
-              for domain, entry in creds_map.items():
-                  if not isinstance(entry, dict):
-                      continue
-                  d = domain.lower().lstrip(".")
-                  if d.startswith("www."):
-                      d = d[4:]
-                  if host == d or host.endswith("." + d):
-                      return entry
-              return {}
-
-          def get_site_hints(target_url: str) -> dict:
-              host = normalize_host(target_url)
-              for domain, hints in SITE_HINTS.items():
-                  if host == domain or host.endswith("." + domain):
-                      return hints
-              return {"register_paths": (), "login_paths": ()}
-
-          def generate_strong_password(min_len: int = 12, max_len: int = 20, require_special: bool = True) -> str:
-              length = max(8, min(max_len, max(min_len, 14)))
-              upper = string.ascii_uppercase
-              lower = string.ascii_lowercase
-              digits = string.digits
-              special = "@#%!" if require_special else ""
-              alphabet = upper + lower + digits + special
-
-              chars = [
-                  secrets.choice(upper),
-                  secrets.choice(lower),
-                  secrets.choice(digits),
-              ]
-              if require_special:
-                  chars.append(secrets.choice(special))
-              while len(chars) < length:
-                  chars.append(secrets.choice(alphabet))
-              secrets.SystemRandom().shuffle(chars)
-              return "".join(chars)
-
-          def detect_password_policy(page) -> tuple[int, int, bool]:
-              min_len = 12
-              max_len = 20
-              require_special = True
-              try:
-                  pwd = page.locator("input[type='password']:visible").first
-                  if pwd.count() > 0:
-                      min_attr = pwd.get_attribute("minlength")
-                      max_attr = pwd.get_attribute("maxlength")
-                      if min_attr and min_attr.isdigit():
-                          min_len = max(8, int(min_attr))
-                      if max_attr and max_attr.isdigit():
-                          max_len = max(min_len, int(max_attr))
-                      pattern = (pwd.get_attribute("pattern") or "").lower()
-                      body_text = (page.locator("body").inner_text() or "").lower()
-                      if (
-                          "no special" in body_text
-                          or "letters and numbers only" in body_text
-                          or ("alphanumeric" in body_text and "special" not in body_text)
-                      ):
-                          require_special = False
-                      elif any(k in body_text for k in ["symbol", "special character", "punctuation"]) or any(
-                          s in pattern for s in ["@", "#", "$", "!", "%"]
-                      ):
-                          require_special = True
-                      m_min = re.search(r"(?:at least|minimum|min)\s*(\d+)\s*(?:characters|chars)", body_text)
-                      if m_min:
-                          min_len = max(min_len, min(32, int(m_min.group(1))))
-              except Exception:
-                  pass
-              return min_len, max_len, require_special
-
-          def send_telegram(token: str, chat_id: str, text: str, buttons: list | None = None) -> int | None:
-              if not token or not chat_id:
-                  return None
-              payload = {
-                  "chat_id": chat_id,
-                  "text": text,
-                  "disable_web_page_preview": True,
-              }
-              if buttons:
-                  payload["reply_markup"] = {"inline_keyboard": buttons}
-              resp = requests.post(
-                  f"https://api.telegram.org/bot{token}/sendMessage",
-                  json=payload,
-                  timeout=20,
-              )
-              if not resp.ok:
-                  print(f"Telegram send failed ({resp.status_code}): {resp.text}", file=sys.stderr)
-                  return None
-              return (resp.json().get("result") or {}).get("message_id")
-
-          def send_telegram_photo(token: str, chat_id: str, path: str, caption: str) -> None:
-              if not token or not chat_id or not path or not os.path.exists(path):
-                  return
-              try:
-                  with open(path, "rb") as fh:
-                      resp = requests.post(
-                          f"https://api.telegram.org/bot{token}/sendPhoto",
-                          data={"chat_id": chat_id, "caption": caption[:900]},
-                          files={"photo": fh},
-                          timeout=30,
-                      )
-                  if not resp.ok:
-                      print(f"Telegram photo failed ({resp.status_code}): {resp.text}", file=sys.stderr)
-              except Exception as exc:
-                  print(f"Telegram photo error: {exc}", file=sys.stderr)
-
-          def answer_callback(token: str, callback_id: str, text: str) -> None:
-              try:
-                  requests.post(
-                      f"https://api.telegram.org/bot{token}/answerCallbackQuery",
-                      json={"callback_query_id": callback_id, "text": text},
-                      timeout=15,
-                  )
-              except Exception:
-                  pass
-
-          def take_shot(page, tag: str) -> str:
-              os.makedirs(SHOT_DIR, exist_ok=True)
-              safe = re.sub(r"[^A-Za-z0-9_-]+", "_", tag)
-              path = os.path.join(SHOT_DIR, f"{safe}.png")
-              try:
-                  page.screenshot(path=path, full_page=True, timeout=15000)
-                  return path
-              except Exception as exc:
-                  print(f"Screenshot warning ({tag}): {exc}", file=sys.stderr)
-                  return ""
-
-          def poll_telegram_replies(token: str, chat_id: str, state: dict, wait_seconds: int = 120) -> dict:
-              deadline = time.time() + wait_seconds
-              offset = int(state.get("last_update_id", 0)) + 1
-              decision = {"approved": None, "otp": None}
-
-              while time.time() < deadline:
-                  remaining = max(1, min(25, int(deadline - time.time())))
-                  try:
-                      resp = requests.get(
-                          f"https://api.telegram.org/bot{token}/getUpdates",
-                          params={"offset": offset, "timeout": remaining},
-                          timeout=remaining + 10,
-                      )
-                      if not resp.ok:
-                          time.sleep(3)
-                          continue
-                      updates = (resp.json() or {}).get("result") or []
-                  except Exception as exc:
-                      print(f"Telegram poll warning: {exc}", file=sys.stderr)
-                      time.sleep(3)
-                      continue
-
-                  for upd in updates:
-                      uid = upd.get("update_id", 0)
-                      if uid >= offset:
-                          offset = uid + 1
-                          state["last_update_id"] = uid
-
-                      cb = upd.get("callback_query")
-                      if cb:
-                          cb_chat = str(((cb.get("message") or {}).get("chat") or {}).get("id", ""))
-                          if cb_chat == str(chat_id):
-                              data = (cb.get("data") or "").strip().lower()
-                              answer_callback(token, cb.get("id", ""), f"Recorded: {data}")
-                              if data == "approve_yes":
-                                  decision["approved"] = True
-                                  return decision
-                              if data == "approve_no":
-                                  decision["approved"] = False
-                                  return decision
-
-                      msg = upd.get("message") or {}
-                      msg_chat = str((msg.get("chat") or {}).get("id", ""))
-                      if msg_chat == str(chat_id):
-                          text = (msg.get("text") or "").strip()
-                          low = text.lower()
-                          if low in ("yes", "y", "approve", "/yes"):
-                              decision["approved"] = True
-                              return decision
-                          if low in ("no", "n", "reject", "/no"):
-                              decision["approved"] = False
-                              return decision
-                          otp_match = re.search(r"(?<!\d)(\d{4,8})(?!\d)", text)
-                          if otp_match and low not in ("yes", "no", "approve", "reject"):
-                              decision["otp"] = otp_match.group(1)
-                              return decision
-
-              return decision
-
-          def groq_chat(groq_key: str, system_msg: str, user_msg: str) -> str:
-              if not groq_key:
-                  return ""
-              try:
-                  resp = requests.post(
-                      "https://api.groq.com/openai/v1/chat/completions",
-                      headers={
-                          "Authorization": f"Bearer {groq_key}",
-                          "Content-Type": "application/json",
-                      },
-                      json={
-                          "model": "llama-3.3-70b-versatile",
-                          "temperature": 0.2,
-                          "messages": [
-                              {"role": "system", "content": system_msg},
-                              {"role": "user", "content": user_msg},
-                          ],
-                      },
-                      timeout=30,
-                  )
-                  if resp.ok:
-                      content = resp.json()["choices"][0]["message"]["content"].strip()
-                      return re.sub(r"^```(?:json)?|```$", "", content, flags=re.MULTILINE).strip()
-              except Exception as exc:
-                  print(f"Groq request warning: {exc}", file=sys.stderr)
-              return ""
-
-          def survey_key(title: str, href: str) -> str:
-              raw = f"{(title or '').strip().lower()}|{(href or '').strip().lower()}"
-              return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-          def dismiss_cookie_banner(page) -> bool:
-              labels = [
-                  "Use necessary cookies only",
-                  "Accept necessary",
-                  "Accept all",
-                  "Allow all cookies",
-                  "Reject all",
-                  "Agree",
-                  "Got it",
-                  "OK",
-              ]
-              for label in labels:
-                  btn = page.get_by_role("button", name=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I))
-                  if btn.count() > 0 and btn.first.is_visible():
-                      try:
-                          btn.first.click(timeout=4000)
-                          page.wait_for_timeout(800)
-                          return True
-                      except Exception:
-                          continue
-              return False
-
-          def detect_headless_block(page, status_code: int | None) -> str | None:
-              if status_code in (403, 429, 503):
-                  return f"http_{status_code}"
-              try:
-                  body_text = (page.locator("body").inner_text() or "").strip()
-              except Exception:
-                  body_text = ""
-              if HEADLESS_BLOCK_RE.search(body_text):
-                  return "challenge_or_captcha"
-              if page.locator("iframe[src*='recaptcha' i], iframe[src*='hcaptcha' i], iframe[src*='turnstile' i]").count() > 0:
-                  return "captcha_iframe"
-              return None
-
-          def launch_browser_session(p, headless: bool):
-              args = [
-                  "--no-sandbox",
-                  "--disable-dev-shm-usage",
-                  "--disable-blink-features=AutomationControlled",
-              ]
-              browser = p.chromium.launch(headless=headless, args=args)
-              context = browser.new_context(
-                  viewport={"width": 412, "height": 915},
-                  user_agent=(
-                      "Mozilla/5.0 (Linux; Android 14; Mobile) "
-                      "AppleWebKit/537.36 (KHTML, like Gecko) "
-                      "Chrome/124.0.0.0 Mobile Safari/537.36"
-                  ),
-              )
-              context.add_init_script(
-                  "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
-              )
-              page = context.new_page()
-              page.set_default_timeout(20000)
-              return browser, context, page
-
-          def _has_auth_inputs(page) -> bool:
-              return (
-                  page.locator(
-                      "input[type='password']:visible, input[type='email']:visible, "
-                      "input[name*='email' i]:visible, input[name*='user' i]:visible"
-                  ).count()
-                  > 0
-              )
-
-          def _wait_for_auth_form(page, timeout_ms: int = 6000) -> bool:
-              deadline = time.time() + (timeout_ms / 1000.0)
-              while time.time() < deadline:
-                  if _has_auth_inputs(page):
-                      return True
-                  page.wait_for_timeout(300)
-              return _has_auth_inputs(page)
-
-          def _click_with_popup_guard(page, locator, target_url: str) -> tuple[object, bool]:
-              before_url = page.url
-              popup_page = None
-              try:
-                  with page.context.expect_page(timeout=2500) as popup_info:
-                      locator.scroll_into_view_if_needed(timeout=4000)
-                      locator.click(timeout=6000)
-                  popup_page = popup_info.value
-              except Exception:
-                  pass
-
-              active = page
-              if popup_page is not None:
-                  try:
-                      popup_page.wait_for_load_state("domcontentloaded", timeout=10000)
-                      if is_same_or_subdomain(popup_page.url, target_url):
-                          active = popup_page
-                      else:
-                          popup_page.close()
-                          return page, False
-                  except Exception:
-                      return page, False
-
-              active.wait_for_timeout(1200)
-              if not is_same_or_subdomain(active.url, target_url):
-                  try:
-                      active.goto(target_url, wait_until="domcontentloaded")
-                  except Exception:
-                      pass
-                  return active, False
-
-              return active, (active.url != before_url or popup_page is not None)
-
-          def open_mobile_menu_if_needed(page) -> str | None:
-              if _has_auth_inputs(page):
-                  return None
-              exact_signup = page.locator("a:visible, button:visible, [role='button']:visible").filter(
-                  has_text=re.compile(r"^\s*(sign\s*up|register|join(\s+now)?|create\s+account)\s*$", re.I)
-              )
-              if exact_signup.count() > 0:
-                  return None
-
-              menu_triggers = [
-                  page.locator("button[aria-expanded='false']:visible").first,
-                  page.get_by_role("button", name=re.compile(r"menu|nav|toggle|drawer|hamburger", re.I)).first,
-                  page.locator(
-                      "[aria-label*='menu' i]:visible, [aria-label*='nav' i]:visible, "
-                      ".hamburger:visible, .navbar-toggler:visible, .menu-toggle:visible"
-                  ).first,
-              ]
-              for trig in menu_triggers:
-                  try:
-                      if trig.count() > 0 and trig.is_visible():
-                          trig.click(timeout=4000)
-                          page.wait_for_timeout(800)
-                          return "opened:mobile_menu"
-                  except Exception:
-                      continue
-              return None
-
-          def open_signup_drawer_or_link(page, target_url: str) -> tuple[object, str | None]:
-              if page.locator("input[type='password']:visible").count() > 0:
-                  return page, None
-
-              dismiss_cookie_banner(page)
-              menu_note = open_mobile_menu_if_needed(page)
-              dismiss_cookie_banner(page)
-
-              exact_re = re.compile(r"^\s*(sign\s*up|register|join(\s+now)?|create\s+account|get\s+started)\s*$", re.I)
-              loose_re = re.compile(r"sign\s*up|register|join|create\s+account", re.I)
-
-              candidate_locators = [
-                  page.get_by_role("link", name=exact_re),
-                  page.get_by_role("button", name=exact_re),
-                  page.get_by_role("menuitem", name=exact_re),
-                  page.locator("a:visible, button:visible, [role='button']:visible, li:visible, div:visible, span:visible").filter(
-                      has_text=exact_re
-                  ),
-                  page.get_by_role("link", name=loose_re),
-                  page.get_by_role("button", name=loose_re),
-              ]
-
-              for loc in candidate_locators:
-                  total = min(loc.count(), 6)
-                  for i in range(total):
-                      el = loc.nth(i)
-                      try:
-                          if not el.is_visible():
-                              continue
-                          href = (el.get_attribute("href") or "").strip()
-                          if href and not href.startswith("#") and not href.lower().startswith("javascript:"):
-                              resolved = urljoin(page.url, href)
-                              if not is_same_or_subdomain(resolved, target_url):
-                                  continue
-                          label = re.sub(r"\s+", " ", (el.inner_text() or "Sign Up").strip())[:40]
-                          page, moved = _click_with_popup_guard(page, el, target_url)
-                          _wait_for_auth_form(page, timeout_ms=5000)
-                          prefix = f"{menu_note}+" if menu_note else ""
-                          status = "navigated_or_opened" if (moved or _has_auth_inputs(page)) else "same_url"
-                          return page, f"{prefix}opened:{label} ({status})"
-                      except Exception:
-                          continue
-
-              hints = get_site_hints(target_url)
-              origin = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
-              for path in hints.get("register_paths") or ():
-                  try:
-                      resp = page.goto(urljoin(origin, path), wait_until="domcontentloaded")
-                      page.wait_for_timeout(1200)
-                      dismiss_cookie_banner(page)
-                      if resp and resp.status < 400 and is_same_or_subdomain(page.url, target_url):
-                          if _has_auth_inputs(page):
-                              return page, f"hint_reg:{path}"
-                  except Exception:
-                      continue
-
-              return page, menu_note
-
-          def navigate_to_surveys_after_signup(page, target_url: str) -> str | None:
-              if re.search(r"/(surveys?|tasks?|offers?|dashboard|panel|home|earn)\b", urlparse(page.url).path, re.I):
-                  if urlparse(page.url).path.lower() != "/surveys" or "triaba.com" not in normalize_host(page.url):
-                      return None
-
-              survey_nav = page.locator("a:visible, button:visible, [role='menuitem']:visible").filter(
-                  has_text=re.compile(r"^\s*(surveys?|available\s+surveys|tasks?|offers?|dashboard|earn)\s*$", re.I)
-              )
-              if survey_nav.count() > 0:
-                  try:
-                      href = (survey_nav.first.get_attribute("href") or "").strip()
-                      if not href or is_same_or_subdomain(urljoin(page.url, href), target_url):
-                          label = re.sub(r"\s+", " ", (survey_nav.first.inner_text() or "Surveys").strip())[:30]
-                          page, moved = _click_with_popup_guard(page, survey_nav.first, target_url)
-                          if moved:
-                              return f"survey_nav:{label}"
-                  except Exception:
-                      pass
-
-              origin = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
-              for path in ("/dashboard", "/Home/Dashboard", "/tasks", "/offers"):
-                  candidate = urljoin(origin, path)
-                  try:
-                      resp = page.goto(candidate, wait_until="domcontentloaded")
-                      page.wait_for_timeout(1200)
-                      if resp and resp.status < 400 and is_same_or_subdomain(page.url, target_url):
-                          if page.locator("input[type='password']:visible").count() == 0:
-                              return f"route:{path}"
-                  except Exception:
-                      continue
-              return None
-
-          def detect_account_exists(page) -> bool:
-              try:
-                  body_text = (page.locator("body").inner_text() or "").strip()
-                  if ALREADY_EXISTS_RE.search(body_text):
-                      return True
-                  aria_text = page.evaluate(
-                      """() => Array.from(document.querySelectorAll('[role="alert"], .error, .invalid-feedback, .alert, [class*="error"], [class*="toast"]'))
-                          .map(e => (e.innerText || '').trim())
-                          .join(' ')"""
-                  )
-                  return bool(ALREADY_EXISTS_RE.search(aria_text or ""))
-              except Exception:
-                  return False
-
-          def _is_authenticated_dashboard(page) -> bool:
-              path = (urlparse(page.url).path or "").lower()
-              if any(k in path for k in ("/dashboard", "/home/dashboard", "/account", "/panel", "/surveys")):
-                  if not any(k in path for k in ("/registration", "/register", "/login", "/join")):
-                      return True
-              body = (page.locator("body").inner_text() or "").lower()
-              return any(k in body for k in ("logout", "log out", "sign out", "my balance", "available surveys", "payout"))
-
-          def attempt_login(page, creds: dict, target_url: str) -> tuple[object, str | None, bool]:
-              email = (creds.get("email") or PROFILE["email"]).strip()
-              password = (creds.get("password") or "").strip()
-              if not password:
-                  return page, "login_skipped:no_password_in_creds", False
-
-              dismiss_cookie_banner(page)
-              login_link = page.locator("a:visible, button:visible").filter(
-                  has_text=re.compile(r"^\s*(log\s*in|sign\s*in|login)\s*$", re.I)
-              )
-              if login_link.count() > 0:
-                  try:
-                      page, _ = _click_with_popup_guard(page, login_link.first, target_url)
-                      _wait_for_auth_form(page, timeout_ms=4000)
-                  except Exception:
-                      pass
-
-              if not _has_auth_inputs(page) or "registration" in urlparse(page.url).path.lower():
-                  hints = get_site_hints(target_url)
-                  origin = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
-                  paths = tuple(hints.get("login_paths") or ()) + ("/login", "/signin", "/sign-in", "/account/login")
-                  for path in paths:
-                      try:
-                          resp = page.goto(urljoin(origin, path), wait_until="domcontentloaded")
-                          page.wait_for_timeout(1200)
-                          dismiss_cookie_banner(page)
-                          if resp and resp.status < 400 and is_same_or_subdomain(page.url, target_url):
-                              if _has_auth_inputs(page):
-                                  break
-                      except Exception:
-                          continue
-
-              email_inputs = page.locator(
-                  "input[type='email']:visible, input[name*='email' i]:visible, input[name*='user' i]:visible"
-              )
-              if email_inputs.count() > 0:
-                  email_inputs.first.fill(email)
-
-              pass_inputs = page.locator("input[type='password']:visible")
-              if pass_inputs.count() > 0:
-                  pass_inputs.first.fill(password)
-
-              for label in ["Log in", "Sign in", "Login", "Continue", "Submit"]:
-                  btn = page.get_by_role("button", name=re.compile(rf"^\s*{label}\s*$", re.I))
-                  if btn.count() > 0 and btn.first.is_visible():
-                      page, moved = _click_with_popup_guard(page, btn.first, target_url)
-                      page.wait_for_timeout(2000)
-                      route = navigate_to_surveys_after_signup(page, target_url)
-                      logged_in = _is_authenticated_dashboard(page)
-                      note = f"login:{label} ({'navigated' if moved else 'same_url'}){f' -> {route}' if route else ''}"
-                      return page, note, logged_in
-
-              return page, "login_form_filled_no_btn", False
-
-          def discover_surveys(page, completed_keys: set[str], target_url: str) -> list[dict]:
-              items = page.evaluate(
-                  """() => {
-                      const out = [];
-                      const nodes = Array.from(document.querySelectorAll('a, button, [role="button"], article, .card, li, tr'));
-                      for (const el of nodes) {
-                          const rect = el.getBoundingClientRect();
-                          if (rect.width < 40 || rect.height < 24) continue;
-                          const style = window.getComputedStyle(el);
-                          if (style.display === 'none' || style.visibility === 'hidden') continue;
-                          const text = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-                          if (!text || text.length > 260) continue;
-                          const low = text.toLowerCase();
-                          const hasReward = /(kes|ksh|usd|\\$|eur|£|pts|points|reward|payout|bonus|survey|task)/i.test(low);
-                          const isNavNoise = /(privacy|terms|cookie|login|sign in|help|about|contact|menu|home|blog|faq|panel|africa|mozambique|lesotho)/i.test(low) && !hasReward;
-                          if (!hasReward || isNavNoise) continue;
-                          const link = el.tagName === 'A' ? el : el.querySelector('a[href]');
-                          const href = link ? (link.getAttribute('href') || '') : '';
-                          out.push({ text, href });
-                      }
-                      const seen = new Set();
-                      const deduped = [];
-                      for (const item of out) {
-                          const k = item.text.toLowerCase() + '|' + item.href.toLowerCase();
-                          if (seen.has(k)) continue;
-                          seen.add(k);
-                          deduped.push(item);
-                      }
-                      return deduped.slice(0, 20);
-                  }"""
-              )
-              candidates = []
-              base_url = page.url
-              for it in items or []:
-                  raw_href = (it.get("href") or "").strip()
-                  href = urljoin(base_url, raw_href) if raw_href else ""
-                  if href and not is_same_or_subdomain(href, target_url):
-                      continue
-                  key = survey_key(it.get("text", ""), href)
-                  if key in completed_keys:
-                      continue
-                  amount_match = re.findall(
-                      r"(?:kes|ksh|usd|\$|eur|£)\s*([0-9]+(?:\.[0-9]+)?)|([0-9]+(?:\.[0-9]+)?)\s*(?:kes|ksh|usd|pts|points)",
-                      it.get("text", "").lower(),
-                  )
-                  score = 0.0
-                  for pair in amount_match:
-                      for num in pair:
-                          if num:
-                              score = max(score, float(num))
-                  candidates.append({
-                      "key": key,
-                      "title": it.get("text", "")[:160],
-                      "href": href,
-                      "heuristic_score": score,
-                  })
-              return candidates
-
-          def pick_highest_rate_survey(groq_key: str, candidates: list[dict], url: str) -> dict | None:
-              if not candidates:
-                  return None
-              fallback = max(candidates, key=lambda c: c["heuristic_score"])
-              if not groq_key:
-                  fallback["reason"] = "Heuristic highest-rate fallback"
-                  return fallback
-              prompt = (
-                  f"URL: {url}\n"
-                  f"User profile: {json.dumps(PROFILE)}\n"
-                  f"Pick the SINGLE survey/task with the highest monetary payout/reward rate.\n"
-                  f"Respond ONLY as JSON: {{\"selected_index\": 0, \"reason\": \"...\"}}\n"
-                  f"Candidates: {json.dumps([{'i': i, 'title': c['title'], 'href': c['href']} for i, c in enumerate(candidates)])}"
-              )
-              raw = groq_chat(
-                  groq_key,
-                  "You select the single highest-paying survey/task and return valid JSON only.",
-                  prompt,
-              )
-              try:
-                  parsed = json.loads(raw)
-                  idx = int(parsed.get("selected_index", -1))
-                  if 0 <= idx < len(candidates):
-                      chosen = dict(candidates[idx])
-                      chosen["reason"] = str(parsed.get("reason", "Groq highest-rate pick"))
-                      return chosen
-              except Exception:
-                  pass
-              fallback["reason"] = "Heuristic highest-rate fallback"
-              return fallback
-
-          def generate_groq_answers(groq_key: str, questions: list[dict], url: str) -> list[str]:
-              fallback = [q.get("options", [PROFILE["name"]])[0] if q.get("options") else PROFILE["name"] for q in questions]
-              if not groq_key or not questions:
-                  return fallback
-              prompt = (
-                  f"URL: {url}\n"
-                  f"User profile: {json.dumps(PROFILE)}\n"
-                  f"Return ONLY a JSON array of strings matching the order of these fields.\n"
-                  f"For select fields with options, pick the best matching option value or label.\n"
-                  f"{json.dumps(questions)}"
-              )
-              raw = groq_chat(
-                  groq_key,
-                  "Return only a valid JSON array of strings.",
-                  prompt,
-              )
-              try:
-                  parsed = json.loads(raw)
-                  if isinstance(parsed, list) and len(parsed) == len(questions):
-                      return [str(x) for x in parsed]
-              except Exception:
-                  pass
-              return fallback
-
-          def detect_otp_channel(page) -> str:
-              body_text = (page.locator("body").inner_text() or "").lower()
-              has_email = bool(re.search(r"\b(email|e-mail|inbox|mail)\b", body_text))
-              has_whatsapp = bool(re.search(r"\b(whatsapp|wa)\b", body_text))
-              has_sms = bool(re.search(r"\b(sms|phone|mobile|text\s*message)\b", body_text))
-              if has_email:
-                  return "email"
-              if has_whatsapp:
-                  return "WhatsApp"
-              if has_sms:
-                  return "phone number (SMS)"
-              return "email (default)"
-
-          def detect_otp_needed(page) -> bool:
-              body_text = (page.locator("body").inner_text() or "").lower()
-              if any(k in body_text for k in ["otp", "verification code", "one-time", "sms code", "enter code", "confirm email"]):
-                  return True
-              otp_inputs = page.locator(
-                  "input[autocomplete='one-time-code'], input[name*='otp' i], input[id*='otp' i], input[placeholder*='code' i]"
-              )
-              return otp_inputs.count() > 0
-
-          def fill_and_submit_otp(page, otp_code: str) -> bool:
-              loc = page.locator(
-                  "input[autocomplete='one-time-code'], input[name*='otp' i], input[id*='otp' i], input[placeholder*='code' i]"
-              )
-              count = loc.count()
-              if count == 0:
-                  return False
-              if count == 1:
-                  loc.first.fill(otp_code)
-              else:
-                  digits = list(otp_code.strip())
-                  for i in range(min(count, len(digits))):
-                      loc.nth(i).fill(digits[i])
-              for label in ["Verify", "Confirm", "Submit", "Continue", "Next"]:
-                  btn = page.get_by_role("button", name=re.compile(label, re.I))
-                  if btn.count() > 0 and btn.first.is_visible():
-                      try:
-                          btn.first.click(timeout=6000)
-                          page.wait_for_timeout(2000)
-                          break
-                      except Exception:
-                          continue
-              return True
-
-          def get_field_meta(el, index: int) -> tuple[str, str]:
-              try:
-                  meta = el.evaluate(
-                      """e => {
-                          let label = '';
-                          if (e.id) {
-                              const lbl = document.querySelector(`label[for="${CSS.escape(e.id)}"]`);
-                              if (lbl && lbl.innerText.trim()) label = lbl.innerText.trim();
-                          }
-                          if (!label) {
-                              const parentLbl = e.closest('label');
-                              if (parentLbl && parentLbl.innerText.trim()) label = parentLbl.innerText.trim();
-                          }
-                          if (!label) {
-                              label = e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.name || e.id || '';
-                          }
-                          const ident = [e.id || '', e.name || '', e.className || ''].join(' ');
-                          return { label, ident };
-                      }"""
-                  )
-                  label = re.sub(r"\s+", " ", (meta.get("label") or "").strip())[:120]
-                  ident = (meta.get("ident") or "").strip()
-                  return (label or f"Field {index + 1}"), ident
-              except Exception:
-                  return f"Field {index + 1}", ""
-
-          def is_widget_noise(label: str, ident: str) -> bool:
-              return bool(WIDGET_NOISE_RE.search(f"{label} {ident}"))
-
-          def check_relevant_boxes(page) -> list[str]:
-              checked = []
-              boxes = page.locator("input[type='checkbox']:visible")
-              for i in range(min(boxes.count(), 12)):
-                  box = boxes.nth(i)
-                  label, ident = get_field_meta(box, i)
-                  if is_widget_noise(label, ident):
-                      continue
-                  low = label.lower()
-                  if any(bad in low for bad in ["unsubscribe", "opt out", "opt-out", "do not sell", "do not share"]):
-                      continue
-                  try:
-                      if not box.is_checked():
-                          box.check(timeout=5000)
-                          checked.append(label)
-                  except Exception:
-                      pass
-
-              radios = page.locator("input[type='radio']:visible")
-              seen_groups = set()
-              for i in range(min(radios.count(), 24)):
-                  r = radios.nth(i)
-                  grp = (r.get_attribute("name") or f"radio_{i}").strip()
-                  if grp in seen_groups or WIDGET_NOISE_RE.search(grp):
-                      continue
-                  seen_groups.add(grp)
-                  try:
-                      group = page.locator(f"input[type='radio'][name='{grp}']:visible")
-                      if any(group.nth(j).is_checked() for j in range(group.count())):
-                          continue
-                      if group.count() > 0:
-                          group.first.check(timeout=5000)
-                          checked.append(f"radio:{grp}")
-                  except Exception:
-                      pass
-              return checked
-
-          def enforce_signup_and_nav(page, creds: dict, target_url: str, already_registered: bool) -> dict:
-              filled = []
-              email = creds.get("email") or PROFILE["email"]
-              raw_user = creds.get("username") or f"{PROFILE['first_name']}_{PROFILE['last_name']}"
-              clean_user = re.sub(r"[^a-z0-9_]", "", raw_user.lower())[:20] or "markson_ke"
-
-              if already_registered and creds.get("password"):
-                  page, login_note, logged_in = attempt_login(page, creds, target_url)
-                  return {
-                      "page": page,
-                      "filled": ["email", "password"],
-                      "checked": [],
-                      "nav_clicked": f"pre_registered->{login_note}",
-                      "password_generated": False,
-                      "registration_done": True,
-                      "logged_in": logged_in,
-                  }
-
-              page, signup_opened = open_signup_drawer_or_link(page, target_url)
-
-              email_inputs = page.locator("input[type='email']:visible, input[name*='email' i]:visible")
-              if email_inputs.count() > 0:
-                  email_inputs.first.fill(email)
-                  filled.append("email")
-
-              user_inputs = page.locator("input[name*='user' i]:visible, input[id*='user' i]:visible")
-              if user_inputs.count() > 0:
-                  user_inputs.first.fill(clean_user)
-                  filled.append("username")
-
-              pass_inputs = page.locator("input[type='password']:visible")
-              password_generated = False
-              if pass_inputs.count() > 0:
-                  password = (creds.get("password") or "").strip()
-                  if not password:
-                      min_len, max_len, require_special = detect_password_policy(page)
-                      password = generate_strong_password(min_len, max_len, require_special)
-                      password_generated = True
-                  for i in range(min(2, pass_inputs.count())):
-                      pass_inputs.nth(i).fill(password)
-                  filled.append("password_generated" if password_generated else "password")
-
-              phone_inputs = page.locator("input[type='tel']:visible, input[name*='phone' i]:visible, input[name*='mobile' i]:visible")
-              if phone_inputs.count() > 0:
-                  phone_inputs.first.fill(PROFILE["phone"])
-                  filled.append("phone")
-
-              name_inputs = page.locator("input[name*='name' i]:visible:not([name*='user' i]):not([id*='user' i])")
-              if name_inputs.count() > 0:
-                  name_inputs.first.fill(PROFILE["name"])
-                  filled.append("name")
-
-              checked = check_relevant_boxes(page)
-
-              nav_clicked = signup_opened
-              submitted_signup = False
-              if filled or checked:
-                  for label in ["Sign up", "Register", "Create account", "Join", "Continue", "Next", "Get started"]:
-                      btn = page.get_by_role("button", name=re.compile(label, re.I))
-                      if btn.count() > 0 and btn.first.is_visible():
-                          page, moved = _click_with_popup_guard(page, btn.first, target_url)
-                          page.wait_for_timeout(1800)
-                          submitted_signup = True
-                          nav_clicked = f"{label} ({'navigated' if moved else 'same_url'})"
-                          break
-
-              registration_done = False
-              logged_in = False
-              if detect_account_exists(page):
-                  registration_done = True
-                  page, login_note, logged_in = attempt_login(page, creds, target_url)
-                  nav_clicked = f"{nav_clicked} -> {login_note}" if nav_clicked else login_note
-              elif submitted_signup and not _has_auth_inputs(page):
-                  registration_done = True
-                  post_signup_route = navigate_to_surveys_after_signup(page, target_url)
-                  if post_signup_route:
-                      nav_clicked = f"{nav_clicked or 'signup'} -> {post_signup_route}"
-
-              return {
-                  "page": page,
-                  "filled": filled,
-                  "checked": checked,
-                  "nav_clicked": nav_clicked,
-                  "password_generated": password_generated,
-                  "registration_done": registration_done,
-                  "logged_in": logged_in,
-              }
-
-          def collect_questions_and_draft(page, groq_key: str, url: str) -> list[dict]:
-              has_form_context = bool(
-                  page.locator("form").count() > 0
-                  or page.locator("textarea:visible").count() > 0
-                  or page.locator("input[type='password']:visible, input[type='email']:visible, input[type='tel']:visible").count() > 0
-              )
-              if not has_form_context:
-                  return []
-
-              loc = page.locator("input:visible:not([type='password']):not([type='hidden']), textarea:visible, select:visible")
-              count = min(loc.count(), 12)
-              specs = []
-              handles = []
-              for i in range(count):
-                  el = loc.nth(i)
-                  tag = el.evaluate("e => e.tagName.toLowerCase()")
-                  itype = (el.get_attribute("type") or "").lower()
-                  label, ident = get_field_meta(el, i)
-                  if is_widget_noise(label, ident):
-                      continue
-                  options = []
-                  if tag == "select":
-                      opts = el.locator("option")
-                      for j in range(min(opts.count(), 12)):
-                          val = (opts.nth(j).get_attribute("value") or "").strip()
-                          txt = (opts.nth(j).inner_text() or "").strip()
-                          if val or txt:
-                              options.append(val or txt)
-                  specs.append({"label": label, "type": itype or tag, "options": options})
-                  handles.append((el, tag, itype, label))
-
-              if not specs:
-                  return []
-
-              answers = generate_groq_answers(groq_key, specs, url)
-              drafts = []
-              for i, (el, tag, itype, label) in enumerate(handles):
-                  ans = answers[i] if i < len(answers) else PROFILE["name"]
-                  if tag == "select":
-                      opts = specs[i]["options"]
-                      chosen = ""
-                      for cand in [ans] + [o for o in opts if o.lower() not in ("", "select", "choose")]:
-                          try:
-                              el.select_option(value=cand, timeout=3000)
-                              chosen = cand
-                              break
-                          except Exception:
-                              try:
-                                  el.select_option(label=cand, timeout=3000)
-                                  chosen = cand
-                                  break
-                              except Exception:
-                                  continue
-                      drafts.append({"question": label, "answer": chosen or "(unchanged)", "kind": "select"})
-                  elif itype in ("checkbox", "radio"):
-                      drafts.append({"question": label, "answer": "checked" if el.is_checked() else "unchecked", "kind": itype})
-                  else:
-                      try:
-                          if not (el.input_value() or "").strip():
-                              el.fill(ans[:300])
-                          val = (el.input_value() or "").strip()
-                          drafts.append({"question": label, "answer": val[:120] if val else "(unchanged)", "kind": itype or tag})
-                      except Exception:
-                          drafts.append({"question": label, "answer": "(unfillable)", "kind": itype or tag})
-              return drafts
-
-          def main() -> int:
+          def notify_telegram(text, photo_path=None):
               token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
               chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-              groq_key = os.environ.get("GROQ_API_KEY", "").strip()
-
               if not token or not chat_id:
-                  print("Error: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required.", file=sys.stderr)
-                  return 1
-
-              state = load_state()
-              creds_map = load_creds()
-              completed_keys = set(state.get("completed_surveys") or [])
-              registered_domains = set(state.get("registered_domains") or [])
-
-              idx = state["index"] % len(TARGETS)
-              url = TARGETS[idx]
-              host = normalize_host(url)
-              creds = get_site_creds(url, creds_map)
-              already_registered = host in registered_domains
-
-              now = datetime.now(timezone.utc).isoformat()
-              summary = {
-                  "timestamp": now,
-                  "url": url,
-                  "final_url": url,
-                  "status": "error",
-                  "title": "",
-                  "headless_used": True,
-                  "headless_fallback_reason": None,
-                  "visible_inputs": 0,
-                  "questions_answered": 0,
-                  "filled": [],
-                  "checked": [],
-                  "nav_clicked": None,
-                  "password_generated": False,
-                  "registration_done": already_registered,
-                  "logged_in": False,
-                  "selected_survey": None,
-                  "skipped_surveys_count": 0,
-                  "otp_channel": None,
-                  "otp_requested": False,
-                  "otp_applied": False,
-                  "submit_clicked": False,
-                  "submitted": False,
-                  "auto_submitted": False,
-                  "gated_reason": None,
-                  "screenshots": [],
-                  "error": None,
-              }
-
+                  return
               try:
-                  with sync_playwright() as p:
-                      headless_mode = True
-                      browser, context, page = launch_browser_session(p, headless=True)
+                  url = f"https://api.telegram.org/bot{token}/sendMessage"
+                  data = urllib.parse.urlencode({"chat_id": chat_id, "text": text[:4000]}).encode()
+                  req = urllib.request.Request(url, data=data)
+                  urllib.request.urlopen(req, timeout=20)
+              except Exception as e:
+                  print(f"Telegram sendMessage failed: {e}")
 
-                      response = page.goto(url, wait_until="domcontentloaded")
+              if photo_path and os.path.exists(photo_path):
+                  try:
+                      boundary = "----AgentBoundary7MA4YWxkTrZu0gW"
+                      with open(photo_path, "rb") as f:
+                          img = f.read()
+                      body = (
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="photo"; filename="capture.png"\r\n'
+                          f"Content-Type: image/png\r\n\r\n"
+                      ).encode() + img + f"\r\n--{boundary}--\r\n".encode()
+                      req = urllib.request.Request(
+                          f"https://api.telegram.org/bot{token}/sendPhoto",
+                          data=body,
+                          headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                      )
+                      urllib.request.urlopen(req, timeout=30)
+                  except Exception as e:
+                      print(f"Telegram sendPhoto failed: {e}")
+
+          def dismiss_cookie_banner(page):
+              selectors = [
+                  "button:has-text('Accept')",
+                  "button:has-text('Accept all')",
+                  "button:has-text('Agree')",
+                  "button:has-text('Allow all')",
+                  "button:has-text('Got it')",
+                  "button:has-text('OK')",
+                  "[id*='cookie'] button",
+                  "[class*='cookie'] button",
+                  "[id*='consent'] button",
+              ]
+              for sel in selectors:
+                  try:
+                      loc = page.locator(sel).first
+                      if loc.is_visible(timeout=600):
+                          loc.click(timeout=1200)
+                          page.wait_for_timeout(400)
+                          return True
+                  except Exception:
+                      continue
+              return False
+
+          def detect_account_exists(page):
+              alert_selectors = [
+                  "[role='alert']",
+                  ".alert",
+                  ".toast",
+                  ".error",
+                  ".validation-summary-errors",
+                  "[class*='error']",
+                  "[class*='alert']",
+                  "[class*='toast']",
+              ]
+              phrases = [
+                  "already exists",
+                  "already registered",
+                  "email is already",
+                  "account exists",
+                  "in use",
+                  "taken",
+              ]
+              for sel in alert_selectors:
+                  try:
+                      nodes = page.locator(sel)
+                      count = min(nodes.count(), 15)
+                      for i in range(count):
+                          txt = (nodes.nth(i).inner_text(timeout=400) or "").strip().lower()
+                          if any(p in txt for p in phrases):
+                              return True
+                  except Exception:
+                      continue
+              return False
+
+          def has_auth_inputs(page):
+              try:
+                  return page.locator("input[type='password'], input[type='email']").count() > 0
+              except Exception:
+                  return False
+
+          def find_creds(creds_map, url):
+              dom = domain_of(url)
+              host = urllib.parse.urlparse(url).netloc.lower()
+              for key in (host, dom, f"www.{dom}", "app.survey-pesa.co.ke", "triaba.com"):
+                  if key in creds_map and isinstance(creds_map[key], dict):
+                      return creds_map[key]
+              for k, v in creds_map.items():
+                  if k in host or dom in k:
+                      return v
+              return {}
+
+          def attempt_login(page, creds, base_url):
+              email = (creds.get("email") or "").strip()
+              password = creds.get("password") or ""
+              if not email or not password:
+                  return False, "login_skipped:missing_creds"
+
+              dom = domain_of(base_url)
+              hints = SITE_HINTS.get(dom, {})
+              origin = f"{urllib.parse.urlparse(base_url).scheme}://{urllib.parse.urlparse(base_url).netloc}"
+              candidates = [base_url] + [origin + p for p in hints.get("login_paths", ["/login"])]
+
+              for candidate in candidates:
+                  try:
+                      if page.url != candidate:
+                          page.goto(candidate, wait_until="domcontentloaded", timeout=25000)
+                          dismiss_cookie_banner(page)
+                      email_loc = page.locator(
+                          "input[type='email'], input[name*='email' i], input[id*='email' i], input[type='text']"
+                      ).first
+                      pass_loc = page.locator("input[type='password']").first
+                      if pass_loc.count() == 0:
+                          continue
+                      if email_loc.count() > 0:
+                          email_loc.fill(email, timeout=4000)
+                      pass_loc.fill(password, timeout=4000)
+                      btn = page.locator(
+                          "button[type='submit'], input[type='submit'], button:has-text('Log in'), button:has-text('Login'), button:has-text('Sign in')"
+                      ).first
+                      if btn.count() > 0:
+                          btn.click(timeout=5000)
+                          page.wait_for_timeout(2500)
+                      if page.locator("input[type='password']").count() == 0 or any(
+                          k in page.url.lower() for k in ("dashboard", "panel", "home", "surveys", "account")
+                      ):
+                          return True, f"login:{urllib.parse.urlparse(page.url).path or '/'}"
+                  except Exception:
+                      continue
+              return False, "login_failed"
+
+          def answer_for_question(text, profile):
+              q = (text or "").lower()
+              if any(k in q for k in ("postal", "zip", "postcode")):
+                  return profile.get("postal_code", "50203")
+              if "email" in q:
+                  return profile.get("email", "oleserianmarkson@gmail.com")
+              if any(k in q for k in ("phone", "mobile", "whatsapp")):
+                  return profile.get("phone", "140270919")
+              if any(k in q for k in ("full name", "your name")):
+                  return profile.get("full_name", "Markson Oleserian")
+              if "gender" in q or "sex" in q:
+                  return profile.get("gender", "Male")
+              if any(k in q for k in ("city", "town")):
+                  return profile.get("city", "Kapsokwony")
+              if "county" in q:
+                  return profile.get("county", "Bungoma")
+              if "country" in q:
+                  return profile.get("country", "Kenya")
+              if any(k in q for k in ("age", "birth year")):
+                  return "22" if "age" in q else profile.get("birth_year", "2004")
+              if any(k in q for k in ("education", "school", "level")):
+                  return "Secondary / Form 4"
+              if any(k in q for k in ("coding", "python", "programming", "tech")):
+                  return "Yes, intermediate (Python, Kotlin, web apps)"
+              if any(k in q for k in ("agric", "farm", "crop")):
+                  return "Yes, smallholder farming in Mount Elgon / Bungoma"
+              if any(k in q for k in ("bank", "mpesa", "mobile money", "payment")):
+                  return "M-Pesa"
+              if any(k in q for k in ("agree", "consent", "confirm", "terms", "privacy")):
+                  return True
+              return "Yes"
+
+          def check_boxes_and_radios(page, profile):
+              checked = 0
+              # Required/consent checkboxes first
+              checkboxes = page.locator("input[type='checkbox']")
+              for i in range(min(checkboxes.count(), 40)):
+                  cb = checkboxes.nth(i)
+                  try:
+                      if not cb.is_visible(timeout=300):
+                          continue
+                      label_txt = ""
                       try:
-                          page.wait_for_load_state("networkidle", timeout=8000)
+                          cb_id = cb.get_attribute("id")
+                          if cb_id:
+                              lbl = page.locator(f"label[for='{cb_id}']").first
+                              if lbl.count() > 0:
+                                  label_txt = lbl.inner_text(timeout=300).lower()
                       except Exception:
                           pass
-                      dismiss_cookie_banner(page)
+                      if any(bad in label_txt for bad in ("newsletter", "marketing", "promotional", "unsubscribe")):
+                          continue
+                      if not cb.is_checked():
+                          cb.check(force=True, timeout=1500)
+                          checked += 1
+                  except Exception:
+                      continue
 
-                      status_code = response.status if response else None
-                      block_reason = detect_headless_block(page, status_code)
-                      if block_reason:
-                          summary["headless_fallback_reason"] = block_reason
+              # Radio groups: pick first non-negative/reasonable option per name
+              radios = page.locator("input[type='radio']")
+              seen_groups = set()
+              for i in range(min(radios.count(), 60)):
+                  r = radios.nth(i)
+                  try:
+                      name = r.get_attribute("name") or f"group_{i}"
+                      if name in seen_groups:
+                          continue
+                      if page.locator(f"input[type='radio'][name='{name}']:checked").count() > 0:
+                          seen_groups.add(name)
+                          continue
+                      if r.is_visible(timeout=300):
+                          r.check(force=True, timeout=1500)
+                          seen_groups.add(name)
+                          checked += 1
+                  except Exception:
+                      continue
+
+              # Select dropdowns: pick postal/country/gender/year defaults when empty
+              selects = page.locator("select")
+              for i in range(min(selects.count(), 25)):
+                  s = selects.nth(i)
+                  try:
+                      if not s.is_visible(timeout=300):
+                          continue
+                      val = (s.input_value() or "").strip()
+                      if val:
+                          continue
+                      options = s.locator("option")
+                      for j in range(1, min(options.count(), 15)):
+                          opt_val = (options.nth(j).get_attribute("value") or "").strip()
+                          opt_txt = (options.nth(j).inner_text() or "").strip().lower()
+                          if opt_val and opt_txt not in ("select", "choose", "--"):
+                              s.select_option(opt_val)
+                              checked += 1
+                              break
+                  except Exception:
+                      continue
+
+              return checked
+
+          def answer_open_questions(page, profile):
+              answered = 0
+              inputs = page.locator("input[type='text'], input[type='number'], input[type='tel'], textarea")
+              for i in range(min(inputs.count(), 25)):
+                  el = inputs.nth(i)
+                  try:
+                      if not el.is_visible(timeout=300):
+                          continue
+                      if (el.input_value() or "").strip():
+                          continue
+                      hint = " ".join(
+                          filter(
+                              None,
+                              [
+                                  el.get_attribute("placeholder") or "",
+                                  el.get_attribute("aria-label") or "",
+                                  el.get_attribute("name") or "",
+                                  el.get_attribute("id") or "",
+                              ],
+                          )
+                      )
+                      ans = answer_for_question(hint, profile)
+                      if isinstance(ans, str):
+                          el.fill(ans, timeout=1500)
+                          answered += 1
+                  except Exception:
+                      continue
+              return answered
+
+          def enforce_signup_and_nav(page, url, state, creds_map, profile):
+              dom = domain_of(url)
+              registered = set(state.get("registered_domains", []))
+              creds = find_creds(creds_map, url)
+              logged_in = False
+              nav_note = "none"
+
+              if dom in registered:
+                  logged_in, nav_note = attempt_login(page, creds, url)
+                  nav_note = f"pre_registered->{nav_note}"
+                  return True, logged_in, nav_note
+
+              if not has_auth_inputs(page):
+                  logged_in, nav_note = attempt_login(page, creds, url)
+                  if logged_in:
+                      registered.add(dom)
+                      state["registered_domains"] = sorted(registered)
+                      return True, True, f"no_form->{nav_note}"
+                  return False, False, "opened:Join (same_url)"
+
+              if detect_account_exists(page):
+                  logged_in, nav_note = attempt_login(page, creds, url)
+                  if logged_in:
+                      registered.add(dom)
+                      state["registered_domains"] = sorted(registered)
+                  return True, logged_in, f"exists->{nav_note}"
+
+              return False, False, "registration_required"
+
+          def discover_surveys(page):
+              links = []
+              try:
+                  anchors = page.locator("a[href]")
+                  for i in range(min(anchors.count(), 80)):
+                      href = (anchors.nth(i).get_attribute("href") or "").strip()
+                      txt = (anchors.nth(i).inner_text(timeout=200) or "").strip()
+                      if any(k in (href + " " + txt).lower() for k in ("survey", "study", "invite", "panel", "reward")):
+                          full = urllib.parse.urljoin(page.url, href)
+                          if full not in links:
+                              links.append(full)
+              except Exception:
+                  pass
+              return links[:10]
+
+          def main():
+              os.makedirs("artifacts", exist_ok=True)
+              state_path = os.environ["STATE_FILE"]
+              with open(state_path, "r", encoding="utf-8") as f:
+                  state = json.load(f)
+
+              targets = load_json_env("ACTIVE_TARGETS_JSON", ["https://www.triaba.com/ke/Join"])
+              override = os.environ.get("OVERRIDE_URL", "").strip()
+              dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+              creds_map = load_json_env("SIGNUP_CREDENTIALS_JSON", {})
+              profile = load_json_env("PROFILE_JSON", {})
+
+              if override:
+                  url = override
+              else:
+                  idx = int(state.get("index", 0)) % len(targets)
+                  url = targets[idx]
+
+              headless = True
+              registered_flag = domain_of(url) in set(state.get("registered_domains", []))
+              logged_in_flag = False
+              nav_note = ""
+              checked = 0
+              answered = 0
+              surveys = []
+              submit_visible = False
+              gate = "ok"
+              shot_path = "artifacts/03_before_submit.png"
+
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(headless=headless)
+                  context = browser.new_context(viewport={"width": 1280, "height": 800})
+                  page = context.new_page()
+
+                  page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                  dismiss_cookie_banner(page)
+                  page.screenshot(path="artifacts/01_loaded.png", full_page=False)
+
+                  registered_flag, logged_in_flag, nav_note = enforce_signup_and_nav(
+                      page, url, state, creds_map, profile
+                  )
+                  dismiss_cookie_banner(page)
+
+                  if not logged_in_flag and not registered_flag:
+                      gate = "registration_required"
+                  else:
+                      surveys = discover_surveys(page)
+                      checked = check_boxes_and_radios(page, profile)
+                      answered = answer_open_questions(page, profile)
+                      submit_btn = page.locator("button[type='submit'], input[type='submit']").first
+                      submit_visible = submit_btn.count() > 0 and submit_btn.is_visible()
+                      if submit_visible and not dry_run:
                           try:
-                              browser.close()
+                              submit_btn.click(timeout=5000)
+                              page.wait_for_timeout(2000)
                           except Exception:
                               pass
-                          headless_mode = False
-                          try:
-                              browser, context, page = launch_browser_session(p, headless=False)
-                              response = page.goto(url, wait_until="domcontentloaded")
-                              try:
-                                  page.wait_for_load_state("networkidle", timeout=8000)
-                              except Exception:
-                                  pass
-                              dismiss_cookie_banner(page)
-                              status_code = response.status if response else None
-                          except Exception as exc:
-                              summary["headless_fallback_reason"] = f"{block_reason}:headful_unavailable({exc})"
-                              headless_mode = True
-                              browser, context, page = launch_browser_session(p, headless=True)
-                              response = page.goto(url, wait_until="domcontentloaded")
-                              dismiss_cookie_banner(page)
-                              status_code = response.status if response else None
 
-                      summary["headless_used"] = headless_mode
-                      summary["status"] = f"http_{status_code}" if status_code else "loaded"
-                      summary["final_url"] = page.url
-                      summary["title"] = (page.title() or "").strip()[:120]
+                  page.screenshot(path=shot_path, full_page=False)
+                  final_url = page.url
+                  browser.close()
 
-                      shot_initial = take_shot(page, f"{idx}_01_loaded")
-                      if shot_initial:
-                          summary["screenshots"].append(shot_initial)
+              if not override:
+                  state["index"] = (int(state.get("index", 0)) + 1) % len(targets)
+              state["last_run"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+              with open(state_path, "w", encoding="utf-8") as f:
+                  json.dump(state, f, indent=2)
 
-                      signup_info = enforce_signup_and_nav(page, creds, url, already_registered)
-                      page = signup_info["page"]
-                      summary["filled"] = signup_info["filled"]
-                      summary["checked"] = signup_info["checked"]
-                      summary["nav_clicked"] = signup_info["nav_clicked"]
-                      summary["password_generated"] = signup_info["password_generated"]
-                      summary["registration_done"] = signup_info["registration_done"]
-                      summary["logged_in"] = signup_info["logged_in"]
-                      summary["final_url"] = page.url
-
-                      if summary["registration_done"] and host:
-                          registered_domains.add(host)
-                          state["registered_domains"] = sorted(registered_domains)
-
-                      if detect_otp_needed(page):
-                          channel = detect_otp_channel(page)
-                          summary["otp_channel"] = channel
-                          summary["otp_requested"] = True
-                          shot_otp = take_shot(page, f"{idx}_02_otp")
-                          if shot_otp:
-                              summary["screenshots"].append(shot_otp)
-                          send_telegram(
-                              token,
-                              chat_id,
-                              (
-                                  f"OTP REQUIRED (via {channel})\n"
-                                  f"URL: {page.url}\n"
-                                  f"Check {channel} (email/phone/WhatsApp) for the code, then reply with the OTP within 2 minutes "
-                                  f"so sign-up can continue."
-                              ),
-                          )
-                          send_telegram_photo(token, chat_id, shot_otp, f"OTP screen ({channel}): {page.url}")
-                          reply = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
-                          if reply["otp"]:
-                              summary["otp_applied"] = fill_and_submit_otp(page, reply["otp"])
-                              summary["registration_done"] = True
-                              if host:
-                                  registered_domains.add(host)
-                                  state["registered_domains"] = sorted(registered_domains)
-                              post_otp_route = navigate_to_surveys_after_signup(page, url)
-                              if post_otp_route:
-                                  summary["nav_clicked"] = f"{summary['nav_clicked'] or 'otp'} -> {post_otp_route}"
-
-                      candidates = []
-                      chosen = None
-                      drafts = []
-                      if summary["registration_done"]:
-                          candidates = discover_surveys(page, completed_keys, url)
-                          chosen = pick_highest_rate_survey(groq_key, candidates, page.url)
-                          if chosen:
-                              summary["selected_survey"] = chosen
-                              summary["skipped_surveys_count"] = max(0, len(candidates) - 1)
-                              if chosen.get("href") and chosen["href"] != page.url and is_same_or_subdomain(chosen["href"], url):
-                                  try:
-                                      page.goto(chosen["href"], wait_until="domcontentloaded")
-                                      page.wait_for_timeout(2000)
-                                  except Exception:
-                                      pass
-                              else:
-                                  try:
-                                      target = page.get_by_text(chosen["title"][:40], exact=False)
-                                      if target.count() > 0 and target.first.is_visible():
-                                          target.first.click(timeout=6000)
-                                          page.wait_for_timeout(2000)
-                                  except Exception:
-                                      pass
-
-                          summary["final_url"] = page.url
-                          summary["visible_inputs"] = page.locator("input:visible, select:visible, textarea:visible").count()
-                          drafts = collect_questions_and_draft(page, groq_key, page.url)
-                      else:
-                          summary["final_url"] = page.url
-                          summary["visible_inputs"] = page.locator("input:visible, select:visible, textarea:visible").count()
-
-                      filled_drafts = [
-                          d for d in drafts
-                          if d.get("answer") not in ("", "(unchanged)", "(unfillable)", "unchecked")
-                      ]
-                      non_select_drafts = [d for d in filled_drafts if d.get("kind") != "select"]
-                      summary["questions_answered"] = len(filled_drafts)
-
-                      shot_draft = take_shot(page, f"{idx}_03_before_submit")
-                      if shot_draft:
-                          summary["screenshots"].append(shot_draft)
-
-                      submit_btn = page.get_by_role("button", name=re.compile(r"submit|finish|complete|confirm|sign up", re.I))
-                      has_submit_btn = submit_btn.count() > 0 and submit_btn.first.is_visible()
-                      on_target_host = is_same_or_subdomain(page.url, url)
-
-                      has_real_work = bool(
-                          on_target_host
-                          and summary["registration_done"]
-                          and (
-                              (chosen and (non_select_drafts or has_submit_btn))
-                              or (len(non_select_drafts) >= 2 and has_submit_btn)
-                              or summary["otp_applied"]
-                          )
-                      )
-                      can_auto_submit = bool(
-                          on_target_host
-                          and summary["registration_done"]
-                          and has_submit_btn
-                          and (non_select_drafts or summary["otp_applied"])
-                      )
-
-                      if not has_real_work:
-                          summary["gated_reason"] = (
-                              "registration_required"
-                              if not summary["registration_done"]
-                              else ("off_host_or_no_real_work" if not on_target_host else "no_real_work")
-                          )
-                          state["pending"] = {
-                              "url": url,
-                              "final_url": page.url,
-                              "timestamp": now,
-                              "selected_survey": chosen,
-                              "questions_answered": summary["questions_answered"],
-                              "drafts": drafts,
-                              "reason": summary["gated_reason"],
-                          }
-                          fallback_note = (
-                              f" (fallback: {summary['headless_fallback_reason']})"
-                              if summary["headless_fallback_reason"]
-                              else ""
-                          )
-                          skip_summary = (
-                              f"Run Summary (Skipped Submit)\n"
-                              f"URL: {page.url}\n"
-                              f"Headless: {headless_mode}{fallback_note}\n"
-                              f"Registered: {summary['registration_done']} | Logged in: {summary['logged_in']}\n"
-                              f"Found: {chosen['title'][:70] if chosen else 'No survey/form found'}\n"
-                              f"Questions answered: {summary['questions_answered']} | Checked: {len(summary['checked'])}\n"
-                              f"Signup nav: {summary['nav_clicked'] or 'None'} | Submit btn: {has_submit_btn}\n"
-                              f"Gate: {summary['gated_reason']}"
-                          )
-                          send_telegram(token, chat_id, skip_summary)
-                          send_telegram_photo(token, chat_id, shot_draft or shot_initial, f"Captured view: {page.url}")
-                      else:
-                          chosen_line = (
-                              f"{chosen['title'][:80]} (skipped {summary['skipped_surveys_count']} others)"
-                              if chosen
-                              else "Survey/form only"
-                          )
-                          preview_lines = "\n".join(f"- {d['question']}: {d['answer']}" for d in filled_drafts[:6]) or "- Survey fields only"
-                          timeout_note = (
-                              "No reply = AUTO-SUBMIT (gated)."
-                              if can_auto_submit
-                              else "No reply = HOLD (missing fields/OTP)."
-                          )
-                          pwd_note = "auto-generated" if summary["password_generated"] else "from creds/none"
-                          approval_text = (
-                              f"FINAL SUBMISSION APPROVAL REQUIRED\n"
-                              f"URL: {page.url}\n"
-                              f"Headless: {headless_mode}\n"
-                              f"Found: {chosen_line}\n"
-                              f"Questions answered: {summary['questions_answered']} | Checked: {len(summary['checked'])}\n"
-                              f"Signup nav: {summary['nav_clicked'] or 'None'} | Password: {pwd_note}\n"
-                              f"Drafted:\n{preview_lines}\n\n"
-                              f"Tap YES or NO within 2 minutes. {timeout_note}"
-                          )
-                          buttons = [[
-                              {"text": "YES - Submit", "callback_data": "approve_yes"},
-                              {"text": "NO - Hold", "callback_data": "approve_no"},
-                          ]]
-                          send_telegram(token, chat_id, approval_text, buttons=buttons)
-                          send_telegram_photo(token, chat_id, shot_draft or shot_initial, f"Before submit: {page.url}")
-                          decision = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
-
-                          if decision["approved"] is False or (decision["approved"] is None and not can_auto_submit):
-                              reason = "rejected" if decision["approved"] is False else "timeout_gated_hold"
-                              summary["gated_reason"] = reason
-                              state["pending"] = {
-                                  "url": url,
-                                  "final_url": page.url,
-                                  "timestamp": now,
-                                  "selected_survey": chosen,
-                                  "questions_answered": summary["questions_answered"],
-                                  "drafts": drafts,
-                                  "reason": reason,
-                              }
-                              send_telegram(token, chat_id, f"Held ({reason}): {page.url}")
-                          else:
-                              auto_submit = decision["approved"] is None
-                              before_url = page.url
-                              if has_submit_btn:
-                                  submit_btn.first.click(timeout=8000)
-                                  page.wait_for_timeout(2500)
-                                  summary["submit_clicked"] = True
-                              shot_after = take_shot(page, f"{idx}_04_after_submit")
-                              if shot_after:
-                                  summary["screenshots"].append(shot_after)
-
-                              body_after = (page.locator("body").inner_text() or "").lower()
-                              url_changed = page.url != before_url
-                              success_text = any(
-                                  k in body_after
-                                  for k in ["thank you", "success", "verified", "registered", "welcome", "submitted"]
-                              )
-                              summary["submitted"] = bool(
-                                  summary["submit_clicked"] and (url_changed or success_text or summary["otp_applied"])
-                              )
-                              summary["auto_submitted"] = auto_submit
-                              state["pending"] = {}
-
-                              if chosen and chosen.get("key") and chosen["key"] not in completed_keys and summary["submitted"]:
-                                  completed_keys.add(chosen["key"])
-                                  state["completed_surveys"] = list(completed_keys)[-200:]
-
-                              mode = "Auto-submitted (2-min timeout)" if auto_submit else "Submitted (approved)"
-                              verified = "verified" if summary["submitted"] else "clicked_unverified"
-                              send_telegram(
-                                  token,
-                                  chat_id,
-                                  f"{mode} [{verified}]\nURL: {page.url}\nQuestions answered: {summary['questions_answered']}",
-                              )
-                              send_telegram_photo(token, chat_id, shot_after, f"After submit: {page.url}")
-
-                      browser.close()
-              except Exception as exc:
-                  summary["error"] = str(exc)[:300]
-                  send_telegram(token, chat_id, f"Browser Agent Error\nURL: {url}\nError: {summary['error']}")
-
-              state["runs"] = (state["runs"] + [summary])[-50:]
-              state["index"] = (idx + 1) % len(TARGETS)
-              save_state(state)
-              print(json.dumps(summary, indent=2))
-              return 0
-
-          if __name__ == "__main__":
-              sys.exit(main())
+              mode_label = "Skipped Submit" if dry_run else "Live"
+              summary = (
+                  f"Run Summary ({mode_label})\n"
+                  f"URL: {final_url}\n"
+                  f"Headless: {headless}\n"
+                  f"Registered: {registered_flag} | Logged in: {logged_in_flag}\n"
+                  f"Found: {len(surveys)} survey/form link(s)\n"
+                  f"Questions answered: {answered} | Checked: {checked}\n"
+                  f"Signup nav: {nav_note} | Submit btn: {submit_visible}\n"
+                  f"Gate: {gate}"
+              )
+              print(summary)
+              notify_telegram(summary, shot_path)
           EOF
+          python browser_agent.py
 
-      - name: Run browser agent
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          SIGNUP_CREDENTIALS_JSON: ${{ secrets.SIGNUP_CREDENTIALS_JSON }}
-        run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" python -u browser_agent.py
-
-      - name: Upload screenshots artifact
+      - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: browser-agent-screenshots-${{ github.run_id }}
-          path: artifacts_shots/*.png
+          name: browser-agent-screenshots
+          path: artifacts/*.png
           if-no-files-found: ignore
-          retention-days: 7
 
-      - name: Persist browser_agent_state.json
+      - name: Commit updated state
+        if: always()
         run: |
-          set -e
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          BRANCH="${GITHUB_REF_NAME:-main}"
-          git fetch origin "$BRANCH" || true
-          git checkout "$BRANCH" 2>/dev/null || true
-          git pull --rebase --autostash origin "$BRANCH" || true
-
-          if [ -f browser_agent_state.json ]; then
-            git add browser_agent_state.json
-            if ! git diff --cached --quiet; then
-              git commit -m "chore: update browser_agent_state.json"
-              git push origin "HEAD:$BRANCH"
-            else
-              echo "No changes to browser_agent_state.json."
-            fi
-          else
-            echo "browser_agent_state.json missing; nothing to commit."
-            exit 1
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${STATE_FILE}"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update browser agent state [skip ci]"
+            git push
           fi
