@@ -1,5 +1,5 @@
 {
-  "index": 0,
+  "index": 1,
   "runs": [
     {
       "timestamp": "2026-12-28T15:52:33.303292+00:00",
@@ -212,17 +212,50 @@
         "artifacts_shots/2_03_before_submit.png"
       ],
       "error": null
+    },
+    {
+      "timestamp": "2026-12-28T20:37:20.959494+00:00",
+      "url": "https://m.geopoll.com",
+      "final_url": "https://m.geopoll.com/Home/LandingPage",
+      "status": "http_200",
+      "title": "",
+      "headless_used": true,
+      "headless_fallback_reason": null,
+      "visible_inputs": 3,
+      "questions_answered": 0,
+      "filled": [],
+      "checked": [
+        "Field 1"
+      ],
+      "nav_clicked": "opened:Sign Up (same_url)",
+      "password_generated": false,
+      "registration_done": false,
+      "selected_survey": null,
+      "skipped_surveys_count": 0,
+      "otp_channel": null,
+      "otp_requested": false,
+      "otp_applied": false,
+      "submit_clicked": false,
+      "submitted": false,
+      "auto_submitted": false,
+      "gated_reason": "registration_required",
+      "screenshots": [
+        "artifacts_shots/0_01_loaded.png",
+        "artifacts_shots/0_03_before_submit.png"
+      ],
+      "error": null
     }
   ],
   "pending": {
-    "url": "https://www.triaba.com/ke/Join",
-    "final_url": "https://www.triaba.com/surveys",
-    "timestamp": "2026-12-28T20:13:00.179755+00:00",
+    "url": "https://m.geopoll.com",
+    "final_url": "https://m.geopoll.com/Home/LandingPage",
+    "timestamp": "2026-12-28T20:37:20.959494+00:00",
     "selected_survey": null,
     "questions_answered": 0,
     "drafts": [],
-    "reason": "no_real_work"
+    "reason": "registration_required"
   },
   "last_update_id": 303714993,
-  "completed_surveys": []
+  "completed_surveys": [],
+  "registered_domains": []
 }
