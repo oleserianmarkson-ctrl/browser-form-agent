@@ -358,6 +358,26 @@ jobs:
               raw = f"{(title or '').strip().lower()}|{(href or '').strip().lower()}"
               return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
+          def dismiss_cookie_banner(page) -> bool:
+              labels = [
+                  "Use necessary cookies only",
+                  "Accept necessary",
+                  "Accept all",
+                  "Allow all cookies",
+                  "Agree",
+                  "Got it",
+              ]
+              for label in labels:
+                  btn = page.get_by_role("button", name=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I))
+                  if btn.count() > 0 and btn.first.is_visible():
+                      try:
+                          btn.first.click(timeout=4000)
+                          page.wait_for_timeout(800)
+                          return True
+                      except Exception:
+                          continue
+              return False
+
           def detect_headless_block(page, status_code: int | None) -> str | None:
               if status_code in (403, 429, 503):
                   return f"http_{status_code}"
@@ -475,6 +495,7 @@ jobs:
                   return page, None
 
               menu_note = open_mobile_menu_if_needed(page)
+              dismiss_cookie_banner(page)
 
               exact_re = re.compile(r"^\s*(sign\s*up|register|join(\s+now)?|create\s+account|get\s+started)\s*$", re.I)
               loose_re = re.compile(r"sign\s*up|register|join|create\s+account", re.I)
@@ -1033,6 +1054,7 @@ jobs:
                           page.wait_for_load_state("networkidle", timeout=8000)
                       except Exception:
                           pass
+                      dismiss_cookie_banner(page)
 
                       status_code = response.status if response else None
                       block_reason = detect_headless_block(page, status_code)
@@ -1050,12 +1072,14 @@ jobs:
                                   page.wait_for_load_state("networkidle", timeout=8000)
                               except Exception:
                                   pass
+                              dismiss_cookie_banner(page)
                               status_code = response.status if response else None
                           except Exception as exc:
                               summary["headless_fallback_reason"] = f"{block_reason}:headful_unavailable({exc})"
                               headless_mode = True
                               browser, context, page = launch_browser_session(p, headless=True)
                               response = page.goto(url, wait_until="domcontentloaded")
+                              dismiss_cookie_banner(page)
                               status_code = response.status if response else None
 
                       summary["headless_used"] = headless_mode
