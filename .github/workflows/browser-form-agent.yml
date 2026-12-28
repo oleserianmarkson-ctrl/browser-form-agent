@@ -7,13 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       target_url:
-        description: "Optional override URL (blank uses state rotation)"
+        description: "Optional override URL (blank uses login-first target)"
         required: false
         default: ""
       dry_run:
         description: "Skip final submit click (true/false)"
         required: false
         default: "false"
+      max_steps:
+        description: "Max multi-step survey pages to advance per run"
+        required: false
+        default: "8"
 
 permissions:
   contents: write
@@ -22,15 +26,16 @@ jobs:
   run-agent:
     runs-on: ubuntu-latest
     env:
-      TARGETS_JSON: '["https://app.survey-pesa.co.ke/registration", "https://www.triaba.com/ke/Join"]'
-      ACTIVE_TARGETS_JSON: '["https://www.triaba.com/ke/Join"]'
+      TARGETS_JSON: '["https://app.survey-pesa.co.ke/login", "https://www.triaba.com/ke/Log-in"]'
+      ACTIVE_TARGETS_JSON: '["https://www.triaba.com/ke/Log-in"]'
       STATE_FILE: "browser_agent_state.json"
       SIGNUP_CREDENTIALS_JSON: ${{ secrets.SIGNUP_CREDENTIALS_JSON }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      PROFILE_JSON: '{"full_name":"Markson Oleserian","email":"oleserianmarkson@gmail.com","username":"markson_oleserian","phone":"140270919","country_code":"+254","gender":"Male","birth_year":"2004","birth_month":"1","birth_day":"1","postal_code":"50203","city":"Kapsokwony","county":"Bungoma","country":"Kenya","education":"Secondary / Form 4 (KCSE 8-4-4)","employment":"Student / Part-time Digital Creator","interests":["technology","software development","finance","agriculture","education"]}'
+      PROFILE_JSON: '{"full_name":"Markson Oleserian","email":"oleserianmarkson@gmail.com","username":"markson_oleserian","phone":"140270919","country_code":"+254","gender":"Male","birth_year":"2004","age":"22","birth_month":"1","birth_day":"1","postal_code":"50203","city":"Kapsokwony","county":"Bungoma","country":"Kenya","education":"Secondary / Form 4 (KCSE 8-4-4)","employment":"Student / Part-time Digital Creator","interests":["technology","software development","finance","agriculture","education"]}'
       DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
       OVERRIDE_URL: ${{ github.event.inputs.target_url || '' }}
+      MAX_STEPS: ${{ github.event.inputs.max_steps || '8' }}
 
     steps:
       - name: Checkout repository
@@ -54,7 +59,7 @@ jobs:
           import json, os
           path = os.environ["STATE_FILE"]
           default_state = {
-              "index": 1,
+              "index": 0,
               "registered_domains": ["triaba.com"],
               "completed_surveys": [],
               "last_run": None
@@ -65,10 +70,10 @@ jobs:
           else:
               with open(path, "r", encoding="utf-8") as f:
                   data = json.load(f)
-              data.setdefault("index", 1)
-              data.setdefault("registered_domains", ["triaba.com"])
-              if "triaba.com" not in data["registered_domains"]:
-                  data["registered_domains"].append("triaba.com")
+              data.setdefault("index", 0)
+              reg = set(data.get("registered_domains", []))
+              reg.add("triaba.com")
+              data["registered_domains"] = sorted(reg)
               data.setdefault("completed_surveys", [])
               with open(path, "w", encoding="utf-8") as f:
                   json.dump(data, f, indent=2)
@@ -80,6 +85,7 @@ jobs:
           import datetime
           import json
           import os
+          import re
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -87,12 +93,17 @@ jobs:
 
           SITE_HINTS = {
               "triaba.com": {
-                  "login_paths": ["/ke/Log-in", "/ke/Login", "/Log-in", "/Login"],
-                  "join_paths": ["/ke/Join", "/Join"],
+                  "login_urls": [
+                      "https://www.triaba.com/ke/Log-in",
+                      "https://www.triaba.com/ke/Login",
+                  ],
+                  "panel_keywords": ("survey", "study", "panel", "reward", "invite", "account", "profile", "balance"),
               },
               "survey-pesa.co.ke": {
-                  "login_paths": ["/login"],
-                  "join_paths": ["/registration"],
+                  "login_urls": [
+                      "https://app.survey-pesa.co.ke/login",
+                  ],
+                  "panel_keywords": ("survey", "task", "dashboard", "reward", "offer", "form"),
               },
           }
 
@@ -156,8 +167,8 @@ jobs:
 
           def dismiss_cookie_banner(page):
               selectors = [
-                  "button:has-text('Accept')",
                   "button:has-text('Accept all')",
+                  "button:has-text('Accept')",
                   "button:has-text('Agree')",
                   "button:has-text('Allow all')",
                   "button:has-text('Got it')",
@@ -169,50 +180,13 @@ jobs:
               for sel in selectors:
                   try:
                       loc = page.locator(sel).first
-                      if loc.is_visible(timeout=600):
+                      if loc.is_visible(timeout=500):
                           loc.click(timeout=1200)
-                          page.wait_for_timeout(400)
+                          page.wait_for_timeout(350)
                           return True
                   except Exception:
                       continue
               return False
-
-          def detect_account_exists(page):
-              alert_selectors = [
-                  "[role='alert']",
-                  ".alert",
-                  ".toast",
-                  ".error",
-                  ".validation-summary-errors",
-                  "[class*='error']",
-                  "[class*='alert']",
-                  "[class*='toast']",
-              ]
-              phrases = [
-                  "already exists",
-                  "already registered",
-                  "email is already",
-                  "account exists",
-                  "in use",
-                  "taken",
-              ]
-              for sel in alert_selectors:
-                  try:
-                      nodes = page.locator(sel)
-                      count = min(nodes.count(), 15)
-                      for i in range(count):
-                          txt = (nodes.nth(i).inner_text(timeout=400) or "").strip().lower()
-                          if any(p in txt for p in phrases):
-                              return True
-                  except Exception:
-                      continue
-              return False
-
-          def has_auth_inputs(page):
-              try:
-                  return page.locator("input[type='password'], input[type='email']").count() > 0
-              except Exception:
-                  return False
 
           def find_creds(creds_map, url):
               dom = domain_of(url)
@@ -225,6 +199,15 @@ jobs:
                       return v
               return {}
 
+          def is_logged_in(page):
+              url_l = page.url.lower()
+              if any(k in url_l for k in ("dashboard", "panel", "surveys", "account", "member", "home")):
+                  if "log-in" not in url_l and "login" not in url_l and "join" not in url_l:
+                      return True
+              return page.locator("input[type='password']").count() == 0 and any(
+                  k in url_l for k in ("triaba.com/ke/", "survey-pesa.co.ke/")
+              )
+
           def attempt_login(page, creds, base_url):
               email = (creds.get("email") or "").strip()
               password = creds.get("password") or ""
@@ -233,8 +216,10 @@ jobs:
 
               dom = domain_of(base_url)
               hints = SITE_HINTS.get(dom, {})
-              origin = f"{urllib.parse.urlparse(base_url).scheme}://{urllib.parse.urlparse(base_url).netloc}"
-              candidates = [base_url] + [origin + p for p in hints.get("login_paths", ["/login"])]
+              candidates = []
+              for u in [base_url] + hints.get("login_urls", []):
+                  if u not in candidates:
+                      candidates.append(u)
 
               for candidate in candidates:
                   try:
@@ -242,10 +227,12 @@ jobs:
                           page.goto(candidate, wait_until="domcontentloaded", timeout=25000)
                           dismiss_cookie_banner(page)
                       email_loc = page.locator(
-                          "input[type='email'], input[name*='email' i], input[id*='email' i], input[type='text']"
+                          "input[type='email'], input[name*='email' i], input[id*='email' i], input[name*='user' i], input[type='text']"
                       ).first
                       pass_loc = page.locator("input[type='password']").first
                       if pass_loc.count() == 0:
+                          if is_logged_in(page):
+                              return True, f"session_active:{urllib.parse.urlparse(page.url).path or '/'}"
                           continue
                       if email_loc.count() > 0:
                           email_loc.fill(email, timeout=4000)
@@ -256,9 +243,7 @@ jobs:
                       if btn.count() > 0:
                           btn.click(timeout=5000)
                           page.wait_for_timeout(2500)
-                      if page.locator("input[type='password']").count() == 0 or any(
-                          k in page.url.lower() for k in ("dashboard", "panel", "home", "surveys", "account")
-                      ):
+                      if is_logged_in(page):
                           return True, f"login:{urllib.parse.urlparse(page.url).path or '/'}"
                   except Exception:
                       continue
@@ -267,53 +252,87 @@ jobs:
           def answer_for_question(text, profile):
               q = (text or "").lower()
               if any(k in q for k in ("postal", "zip", "postcode")):
-                  return profile.get("postal_code", "50203")
+                  return str(profile.get("postal_code", "50203"))
               if "email" in q:
-                  return profile.get("email", "oleserianmarkson@gmail.com")
+                  return str(profile.get("email", "oleserianmarkson@gmail.com"))
               if any(k in q for k in ("phone", "mobile", "whatsapp")):
-                  return profile.get("phone", "140270919")
+                  return str(profile.get("phone", "140270919"))
               if any(k in q for k in ("full name", "your name")):
-                  return profile.get("full_name", "Markson Oleserian")
+                  return str(profile.get("full_name", "Markson Oleserian"))
               if "gender" in q or "sex" in q:
-                  return profile.get("gender", "Male")
+                  return str(profile.get("gender", "Male"))
               if any(k in q for k in ("city", "town")):
-                  return profile.get("city", "Kapsokwony")
+                  return str(profile.get("city", "Kapsokwony"))
               if "county" in q:
-                  return profile.get("county", "Bungoma")
+                  return str(profile.get("county", "Bungoma"))
               if "country" in q:
-                  return profile.get("country", "Kenya")
-              if any(k in q for k in ("age", "birth year")):
-                  return "22" if "age" in q else profile.get("birth_year", "2004")
+                  return str(profile.get("country", "Kenya"))
+              if "birth year" in q:
+                  return str(profile.get("birth_year", "2004"))
+              if re.search(r"\bage\b", q):
+                  return str(profile.get("age", "22"))
               if any(k in q for k in ("education", "school", "level")):
-                  return "Secondary / Form 4"
-              if any(k in q for k in ("coding", "python", "programming", "tech")):
-                  return "Yes, intermediate (Python, Kotlin, web apps)"
-              if any(k in q for k in ("agric", "farm", "crop")):
-                  return "Yes, smallholder farming in Mount Elgon / Bungoma"
+                  return "Secondary / Form 4 (KCSE 8-4-4)"
+              if any(k in q for k in ("coding", "python", "programming", "tech", "software")):
+                  return "Intermediate experience with Python, Kotlin, and web applications"
+              if any(k in q for k in ("agric", "farm", "crop", "livestock")):
+                  return "Smallholder farming and agriculture in Mount Elgon / Bungoma"
               if any(k in q for k in ("bank", "mpesa", "mobile money", "payment")):
                   return "M-Pesa"
               if any(k in q for k in ("agree", "consent", "confirm", "terms", "privacy")):
                   return True
               return "Yes"
 
+          def score_radio_option(label_text, group_text):
+              txt = (label_text or "").strip().lower()
+              grp = (group_text or "").strip().lower()
+              if any(k in grp for k in ("gender", "sex")):
+                  if re.search(r"\bmale\b", txt) and "female" not in txt:
+                      return 100
+              if any(k in grp for k in ("country", "location", "residence")):
+                  if "kenya" in txt:
+                      return 100
+              if any(k in grp for k in ("payment", "payout", "mobile money")):
+                  if "m-pesa" in txt or "mpesa" in txt:
+                      return 100
+              if any(k in grp for k in ("education", "qualification", "school")):
+                  if any(k in txt for k in ("secondary", "high school", "form 4", "kcse")):
+                      return 95
+              if any(k in grp for k in ("interest", "sector", "industry", "skills")):
+                  if any(k in txt for k in ("tech", "it", "software", "finance", "agric", "educat")):
+                      return 90
+              if any(bad in txt for bad in ("prefer not to say", "none of the above", "decline", "refuse", "opt out")):
+                  return -50
+              if any(good in txt for good in ("agree", "accept", "yes", "continue")):
+                  return 40
+              return 10
+
+          def get_radio_label(page, radio):
+              try:
+                  rid = radio.get_attribute("id")
+                  if rid:
+                      lbl = page.locator(f"label[for='{rid}']").first
+                      if lbl.count() > 0:
+                          return (lbl.inner_text(timeout=300) or "").strip()
+              except Exception:
+                  pass
+              try:
+                  parent_txt = (radio.locator("xpath=ancestor::*[self::label or self::li or self::div][1]").inner_text(timeout=300) or "").strip()
+                  return parent_txt[:160]
+              except Exception:
+                  return ""
+
           def check_boxes_and_radios(page, profile):
               checked = 0
+
               checkboxes = page.locator("input[type='checkbox']")
-              for i in range(min(checkboxes.count(), 40)):
+              for i in range(min(checkboxes.count(), 50)):
                   cb = checkboxes.nth(i)
                   try:
                       if not cb.is_visible(timeout=300):
                           continue
-                      label_txt = ""
-                      try:
-                          cb_id = cb.get_attribute("id")
-                          if cb_id:
-                              lbl = page.locator(f"label[for='{cb_id}']").first
-                              if lbl.count() > 0:
-                                  label_txt = lbl.inner_text(timeout=300).lower()
-                      except Exception:
-                          pass
-                      if any(bad in label_txt for bad in ("newsletter", "marketing", "promotional", "unsubscribe")):
+                      label_txt = get_radio_label(page, cb).lower()
+                      if any(bad in label_txt for bad in ("newsletter", "marketing", "promotional", "unsubscribe", "spam")):
                           continue
                       if not cb.is_checked():
                           cb.check(force=True, timeout=1500)
@@ -322,19 +341,31 @@ jobs:
                       continue
 
               radios = page.locator("input[type='radio']")
-              seen_groups = set()
-              for i in range(min(radios.count(), 60)):
+              groups = {}
+              for i in range(min(radios.count(), 80)):
                   r = radios.nth(i)
                   try:
+                      if not r.is_visible(timeout=300):
+                          continue
                       name = r.get_attribute("name") or f"group_{i}"
-                      if name in seen_groups:
+                      groups.setdefault(name, []).append(r)
+                  except Exception:
+                      continue
+
+              for name, opts in groups.items():
+                  try:
+                      if any(o.is_checked() for o in opts):
                           continue
-                      if page.locator(f"input[type='radio'][name='{name}']:checked").count() > 0:
-                          seen_groups.add(name)
-                          continue
-                      if r.is_visible(timeout=300):
-                          r.check(force=True, timeout=1500)
-                          seen_groups.add(name)
+                      best_opt = None
+                      best_score = -999
+                      for o in opts:
+                          lbl = get_radio_label(page, o)
+                          sc = score_radio_option(lbl, name)
+                          if sc > best_score:
+                              best_score = sc
+                              best_opt = o
+                      if best_opt is not None:
+                          best_opt.check(force=True, timeout=1500)
                           checked += 1
                   except Exception:
                       continue
@@ -345,17 +376,25 @@ jobs:
                   try:
                       if not s.is_visible(timeout=300):
                           continue
-                      val = (s.input_value() or "").strip()
-                      if val:
+                      if (s.input_value() or "").strip():
                           continue
                       options = s.locator("option")
-                      for j in range(1, min(options.count(), 15)):
+                      preferred = []
+                      fallback = None
+                      for j in range(1, min(options.count(), 25)):
                           opt_val = (options.nth(j).get_attribute("value") or "").strip()
-                          opt_txt = (options.nth(j).inner_text() or "").strip().lower()
-                          if opt_val and opt_txt not in ("select", "choose", "--"):
-                              s.select_option(opt_val)
-                              checked += 1
-                              break
+                          opt_txt = (options.nth(j).inner_text() or "").strip()
+                          if not opt_val or opt_txt.lower() in ("select", "choose", "--", "please select"):
+                              continue
+                          if fallback is None:
+                              fallback = opt_val
+                          sc = score_radio_option(opt_txt, s.get_attribute("name") or "")
+                          if sc >= 80:
+                              preferred.append((sc, opt_val))
+                      chosen = sorted(preferred, reverse=True)[0][1] if preferred else fallback
+                      if chosen:
+                          s.select_option(chosen)
+                          checked += 1
                   except Exception:
                       continue
 
@@ -364,7 +403,7 @@ jobs:
           def answer_open_questions(page, profile):
               answered = 0
               inputs = page.locator("input[type='text'], input[type='number'], input[type='tel'], textarea")
-              for i in range(min(inputs.count(), 25)):
+              for i in range(min(inputs.count(), 30)):
                   el = inputs.nth(i)
                   try:
                       if not el.is_visible(timeout=300):
@@ -390,49 +429,53 @@ jobs:
                       continue
               return answered
 
-          def enforce_signup_and_nav(page, url, state, creds_map, profile):
-              dom = domain_of(url)
-              registered = set(state.get("registered_domains", []))
-              creds = find_creds(creds_map, url)
-              logged_in = False
-              nav_note = "none"
-
-              if dom in registered:
-                  logged_in, nav_note = attempt_login(page, creds, url)
-                  nav_note = f"pre_registered->{nav_note}"
-                  return True, logged_in, nav_note
-
-              if not has_auth_inputs(page):
-                  logged_in, nav_note = attempt_login(page, creds, url)
-                  if logged_in:
-                      registered.add(dom)
-                      state["registered_domains"] = sorted(registered)
-                      return True, True, f"no_form->{nav_note}"
-                  return False, False, "opened:Join (same_url)"
-
-              if detect_account_exists(page):
-                  logged_in, nav_note = attempt_login(page, creds, url)
-                  if logged_in:
-                      registered.add(dom)
-                      state["registered_domains"] = sorted(registered)
-                  return True, logged_in, f"exists->{nav_note}"
-
-              return False, False, "registration_required"
-
           def discover_surveys(page):
               links = []
               try:
                   anchors = page.locator("a[href]")
-                  for i in range(min(anchors.count(), 80)):
+                  for i in range(min(anchors.count(), 120)):
                       href = (anchors.nth(i).get_attribute("href") or "").strip()
                       txt = (anchors.nth(i).inner_text(timeout=200) or "").strip()
-                      if any(k in (href + " " + txt).lower() for k in ("survey", "study", "invite", "panel", "reward")):
+                      combo = (href + " " + txt).lower()
+                      if any(k in combo for k in ("survey", "study", "invite", "panel", "reward", "start", "take")):
+                          if any(skip in combo for skip in ("logout", "sign out", "privacy", "terms", "faq", "join")):
+                              continue
                           full = urllib.parse.urljoin(page.url, href)
-                          if full not in links:
+                          if full not in links and full.startswith(("http://", "https://")):
                               links.append(full)
               except Exception:
                   pass
               return links[:10]
+
+          def click_next_or_submit(page, dry_run):
+              next_selectors = [
+                  "button:has-text('Next')",
+                  "input[type='button'][value*='Next' i]",
+                  "button:has-text('Continue')",
+                  "a:has-text('Next')",
+                  "a:has-text('Continue')",
+              ]
+              for sel in next_selectors:
+                  try:
+                      loc = page.locator(sel).first
+                      if loc.is_visible(timeout=500):
+                          loc.click(timeout=3000)
+                          page.wait_for_timeout(1800)
+                          return True, "next"
+                  except Exception:
+                      continue
+
+              submit_btn = page.locator("button[type='submit'], input[type='submit'], button:has-text('Submit'), button:has-text('Finish')").first
+              if submit_btn.count() > 0 and submit_btn.is_visible():
+                  if dry_run:
+                      return False, "submit_dry_run"
+                  try:
+                      submit_btn.click(timeout=4000)
+                      page.wait_for_timeout(2000)
+                      return False, "submitted"
+                  except Exception:
+                      return False, "submit_error"
+              return False, "none"
 
           def main():
               os.makedirs("artifacts", exist_ok=True)
@@ -440,27 +483,30 @@ jobs:
               with open(state_path, "r", encoding="utf-8") as f:
                   state = json.load(f)
 
-              targets = load_json_env("ACTIVE_TARGETS_JSON", ["https://www.triaba.com/ke/Join"])
+              targets = load_json_env("ACTIVE_TARGETS_JSON", ["https://www.triaba.com/ke/Log-in"])
               override = os.environ.get("OVERRIDE_URL", "").strip()
               dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+              max_steps = max(1, int(os.environ.get("MAX_STEPS", "8") or "8"))
               creds_map = load_json_env("SIGNUP_CREDENTIALS_JSON", {})
               profile = load_json_env("PROFILE_JSON", {})
 
-              if override:
-                  url = override
-              else:
-                  idx = int(state.get("index", 0)) % len(targets)
-                  url = targets[idx]
+              url = override or targets[int(state.get("index", 0)) % len(targets)]
+              dom = domain_of(url)
+              registered = set(state.get("registered_domains", []))
+              registered.add("triaba.com")
+              state["registered_domains"] = sorted(registered)
+              registered_flag = True
 
               headless = True
-              registered_flag = domain_of(url) in set(state.get("registered_domains", []))
               logged_in_flag = False
-              nav_note = ""
-              checked = 0
-              answered = 0
+              nav_note = "skip_signup"
+              checked_total = 0
+              answered_total = 0
+              steps_taken = 0
               surveys = []
-              submit_visible = False
-              gate = "ok"
+              clicked_survey = None
+              submit_status = "none"
+              gate = "login_required"
               shot_path = "artifacts/03_before_submit.png"
 
               with sync_playwright() as p:
@@ -472,25 +518,40 @@ jobs:
                   dismiss_cookie_banner(page)
                   page.screenshot(path="artifacts/01_loaded.png", full_page=False)
 
-                  registered_flag, logged_in_flag, nav_note = enforce_signup_and_nav(
-                      page, url, state, creds_map, profile
-                  )
+                  creds = find_creds(creds_map, url)
+                  logged_in_flag, nav_note = attempt_login(page, creds, url)
                   dismiss_cookie_banner(page)
 
-                  if not logged_in_flag and not registered_flag:
-                      gate = "registration_required"
-                  else:
+                  if logged_in_flag:
+                      gate = "ok"
                       surveys = discover_surveys(page)
-                      checked = check_boxes_and_radios(page, profile)
-                      answered = answer_open_questions(page, profile)
-                      submit_btn = page.locator("button[type='submit'], input[type='submit']").first
-                      submit_visible = submit_btn.count() > 0 and submit_btn.is_visible()
-                      if submit_visible and not dry_run:
+                      completed = set(state.get("completed_surveys", []))
+                      next_survey = next((s for s in surveys if s not in completed), None)
+                      if next_survey and next_survey != page.url:
                           try:
-                              submit_btn.click(timeout=5000)
-                              page.wait_for_timeout(2000)
+                              page.goto(next_survey, wait_until="domcontentloaded", timeout=25000)
+                              dismiss_cookie_banner(page)
+                              clicked_survey = next_survey
                           except Exception:
                               pass
+
+                      for _ in range(max_steps):
+                          c = check_boxes_and_radios(page, profile)
+                          a = answer_open_questions(page, profile)
+                          checked_total += c
+                          answered_total += a
+                          moved, status = click_next_or_submit(page, dry_run)
+                          submit_status = status
+                          if moved:
+                              steps_taken += 1
+                              dismiss_cookie_banner(page)
+                          else:
+                              if status == "submitted" and clicked_survey:
+                                  completed.add(clicked_survey)
+                                  state["completed_surveys"] = sorted(completed)[-100:]
+                              break
+                  else:
+                      gate = "login_failed"
 
                   page.screenshot(path=shot_path, full_page=False)
                   final_url = page.url
@@ -509,37 +570,16 @@ jobs:
                   f"Headless: {headless}\n"
                   f"Registered: {registered_flag} | Logged in: {logged_in_flag}\n"
                   f"Found: {len(surveys)} survey/form link(s)\n"
-                  f"Questions answered: {answered} | Checked: {checked}\n"
-                  f"Signup nav: {nav_note} | Submit btn: {submit_visible}\n"
+                  f"Survey opened: {clicked_survey or 'none'}\n"
+                  f"Steps (Next): {steps_taken} | Submit: {submit_status}\n"
+                  f"Questions answered: {answered_total} | Checked: {checked_total}\n"
+                  f"Signup nav: {nav_note}\n"
                   f"Gate: {gate}"
               )
               print(summary)
               notify_telegram(summary, shot_path)
           EOF
           python browser_agent.py
-
-      - name: Notify Telegram (fallback & diagnostics)
-        if: always()
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          TOKEN=$(printf '%s' "$TELEGRAM_BOT_TOKEN" | tr -d '\r\n' | sed -e 's/^["'\''[:space:]]*//' -e 's/["'\''[:space:]]*$//')
-          CHAT_ID=$(printf '%s' "$TELEGRAM_CHAT_ID" | tr -d '\r\n' | sed -e 's/^["'\''[:space:]]*//' -e 's/["'\''[:space:]]*$//')
-          if [ -z "$TOKEN" ] || [ -z "$CHAT_ID" ]; then
-            echo "Telegram diagnostic: missing secret(s) token_set=$([ -n "$TOKEN" ] && echo yes || echo no) chat_id_set=$([ -n "$CHAT_ID" ] && echo yes || echo no)"
-            exit 0
-          fi
-          curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-            -d "chat_id=${CHAT_ID}" \
-            --data-urlencode "text=Agent run finished (${GITHUB_WORKFLOW} #${GITHUB_RUN_NUMBER})"
-          echo ""
-          if [ -f "artifacts/03_before_submit.png" ]; then
-            curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
-              -F "chat_id=${CHAT_ID}" \
-              -F "photo=@artifacts/03_before_submit.png"
-            echo ""
-          fi
 
       - name: Upload screenshots
         if: always()
