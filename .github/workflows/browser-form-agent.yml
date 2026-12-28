@@ -38,17 +38,19 @@ jobs:
       - name: Write agent script
         run: |
           cat <<'EOF' > browser_agent.py
+          import hashlib
           import json
           import os
           import re
           import sys
           import time
           from datetime import datetime, timezone
-          from urllib.parse import urlparse
+          from urllib.parse import urljoin, urlparse
           import requests
           from playwright.sync_api import sync_playwright
 
           STATE_FILE = "browser_agent_state.json"
+          SHOT_DIR = "artifacts_shots"
           TARGETS = [
               "https://m.geopoll.com",
               "https://app.survey-pesa.co.ke",
@@ -61,7 +63,7 @@ jobs:
               "last_name": "Oleserian",
               "email": "oleserianmarkson@gmail.com",
               "phone": "+254140270919",
-              "location": "Kapsogom, Bungoma County, Kenya",
+              "location": "Kopsiro / Kapsogom, Bungoma County, Kenya",
               "focus": ["assistive technology", "medicine", "history"],
           }
 
@@ -74,11 +76,18 @@ jobs:
                               data.setdefault("index", 0)
                               data.setdefault("runs", [])
                               data.setdefault("pending", {})
+                              data.setdefault("completed_surveys", [])
                               data.setdefault("last_update_id", 0)
                               return data
                   except Exception as exc:
                       print(f"Warning: failed to parse {STATE_FILE}: {exc}", file=sys.stderr)
-              return {"index": 0, "runs": [], "pending": {}, "last_update_id": 0}
+              return {
+                  "index": 0,
+                  "runs": [],
+                  "pending": {},
+                  "completed_surveys": [],
+                  "last_update_id": 0,
+              }
 
           def save_state(state: dict) -> None:
               with open(STATE_FILE, "w", encoding="utf-8") as f:
@@ -110,7 +119,6 @@ jobs:
 
           def send_telegram(token: str, chat_id: str, text: str, buttons: list | None = None) -> int | None:
               if not token or not chat_id:
-                  print("Warning: missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", file=sys.stderr)
                   return None
               payload = {
                   "chat_id": chat_id,
@@ -127,15 +135,44 @@ jobs:
               if not resp.ok:
                   print(f"Telegram send failed ({resp.status_code}): {resp.text}", file=sys.stderr)
                   return None
-              data = resp.json()
-              return (data.get("result") or {}).get("message_id")
+              return (resp.json().get("result") or {}).get("message_id")
+
+          def send_telegram_photo(token: str, chat_id: str, path: str, caption: str) -> None:
+              if not token or not chat_id or not path or not os.path.exists(path):
+                  return
+              try:
+                  with open(path, "rb") as fh:
+                      resp = requests.post(
+                          f"https://api.telegram.org/bot{token}/sendPhoto",
+                          data={"chat_id": chat_id, "caption": caption[:900]},
+                          files={"photo": fh},
+                          timeout=30,
+                      )
+                  if not resp.ok:
+                      print(f"Telegram photo failed ({resp.status_code}): {resp.text}", file=sys.stderr)
+              except Exception as exc:
+                  print(f"Telegram photo error: {exc}", file=sys.stderr)
 
           def answer_callback(token: str, callback_id: str, text: str) -> None:
-              requests.post(
-                  f"https://api.telegram.org/bot{token}/answerCallbackQuery",
-                  json={"callback_query_id": callback_id, "text": text},
-                  timeout=15,
-              )
+              try:
+                  requests.post(
+                      f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+                      json={"callback_query_id": callback_id, "text": text},
+                      timeout=15,
+                  )
+              except Exception:
+                  pass
+
+          def take_shot(page, tag: str) -> str:
+              os.makedirs(SHOT_DIR, exist_ok=True)
+              safe = re.sub(r"[^A-Za-z0-9_-]+", "_", tag)
+              path = os.path.join(SHOT_DIR, f"{safe}.png")
+              try:
+                  page.screenshot(path=path, full_page=True, timeout=15000)
+                  return path
+              except Exception as exc:
+                  print(f"Screenshot warning ({tag}): {exc}", file=sys.stderr)
+                  return ""
 
           def poll_telegram_replies(token: str, chat_id: str, state: dict, wait_seconds: int = 120) -> dict:
               deadline = time.time() + wait_seconds
@@ -189,22 +226,15 @@ jobs:
                           if low in ("no", "n", "reject", "/no"):
                               decision["approved"] = False
                               return decision
-                          otp_match = re.fullmatch(r"[A-Za-z0-9\-]{4,10}", text)
-                          if otp_match and any(ch.isdigit() for ch in text):
+                          if re.fullmatch(r"[A-Za-z0-9\-]{4,10}", text) and any(ch.isdigit() for ch in text):
                               decision["otp"] = text
                               return decision
 
               return decision
 
-          def generate_groq_answers(groq_key: str, questions: list[str], url: str) -> list[str]:
-              if not groq_key or not questions:
-                  return [PROFILE["name"] for _ in questions]
-              prompt = (
-                  f"URL: {url}\n"
-                  f"User profile: {json.dumps(PROFILE)}\n"
-                  f"Provide concise, truthful survey/form answers for these questions as a JSON array of strings:\n"
-                  f"{json.dumps(questions)}"
-              )
+          def groq_chat(groq_key: str, system_msg: str, user_msg: str) -> str:
+              if not groq_key:
+                  return ""
               try:
                   resp = requests.post(
                       "https://api.groq.com/openai/v1/chat/completions",
@@ -216,26 +246,136 @@ jobs:
                           "model": "llama-3.3-70b-versatile",
                           "temperature": 0.2,
                           "messages": [
-                              {"role": "system", "content": "Return only a JSON array of strings."},
-                              {"role": "user", "content": prompt},
+                              {"role": "system", "content": system_msg},
+                              {"role": "user", "content": user_msg},
                           ],
                       },
                       timeout=30,
                   )
                   if resp.ok:
                       content = resp.json()["choices"][0]["message"]["content"].strip()
-                      content = re.sub(r"^```(?:json)?|```$", "", content, flags=re.MULTILINE).strip()
-                      parsed = json.loads(content)
-                      if isinstance(parsed, list):
-                          return [str(x) for x in parsed[: len(questions)]]
+                      return re.sub(r"^```(?:json)?|```$", "", content, flags=re.MULTILINE).strip()
               except Exception as exc:
-                  print(f"Groq answer fallback: {exc}", file=sys.stderr)
-              return [PROFILE["name"] for _ in questions]
+                  print(f"Groq request warning: {exc}", file=sys.stderr)
+              return ""
+
+          def survey_key(title: str, href: str) -> str:
+              raw = f"{(title or '').strip().lower()}|{(href or '').strip().lower()}"
+              return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+          def discover_surveys(page, completed_keys: set[str]) -> list[dict]:
+              items = page.evaluate(
+                  """() => {
+                      const out = [];
+                      const nodes = Array.from(document.querySelectorAll('a, button, [role="button"], article, .card, li, tr'));
+                      for (const el of nodes) {
+                          const rect = el.getBoundingClientRect();
+                          if (rect.width < 40 || rect.height < 24) continue;
+                          const style = window.getComputedStyle(el);
+                          if (style.display === 'none' || style.visibility === 'hidden') continue;
+                          const text = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                          if (!text || text.length > 260) continue;
+                          const low = text.toLowerCase();
+                          const hasReward = /(kes|ksh|usd|\\$|eur|£|pts|points|reward|payout|bonus|survey|task)/i.test(low);
+                          const isNavNoise = /(privacy|terms|cookie|login|sign in|help|about|contact|menu|home)/i.test(low) && !hasReward;
+                          if (!hasReward || isNavNoise) continue;
+                          const link = el.tagName === 'A' ? el : el.querySelector('a[href]');
+                          const href = link ? (link.getAttribute('href') || '') : '';
+                          out.push({ text, href });
+                      }
+                      const seen = new Set();
+                      const deduped = [];
+                      for (const item of out) {
+                          const k = item.text.toLowerCase() + '|' + item.href.toLowerCase();
+                          if (seen.has(k)) continue;
+                          seen.add(k);
+                          deduped.push(item);
+                      }
+                      return deduped.slice(0, 20);
+                  }"""
+              )
+              candidates = []
+              base_url = page.url
+              for it in items or []:
+                  href = urljoin(base_url, it.get("href") or "")
+                  key = survey_key(it.get("text", ""), href)
+                  if key in completed_keys:
+                      continue
+                  amount_match = re.findall(
+                      r"(?:kes|ksh|usd|\$|eur|£)\s*([0-9]+(?:\.[0-9]+)?)|([0-9]+(?:\.[0-9]+)?)\s*(?:kes|ksh|usd|pts|points)",
+                      it.get("text", "").lower(),
+                  )
+                  score = 0.0
+                  for pair in amount_match:
+                      for num in pair:
+                          if num:
+                              score = max(score, float(num))
+                  candidates.append({
+                      "key": key,
+                      "title": it.get("text", "")[:160],
+                      "href": href,
+                      "heuristic_score": score,
+                  })
+              return candidates
+
+          def pick_highest_rate_survey(groq_key: str, candidates: list[dict], url: str) -> dict | None:
+              if not candidates:
+                  return None
+              fallback = max(candidates, key=lambda c: c["heuristic_score"])
+              if not groq_key:
+                  fallback["reason"] = "Heuristic highest-rate fallback"
+                  return fallback
+              prompt = (
+                  f"URL: {url}\n"
+                  f"User profile: {json.dumps(PROFILE)}\n"
+                  f"Pick the SINGLE survey/task with the highest monetary payout/reward rate.\n"
+                  f"Respond ONLY as JSON: {{\"selected_index\": 0, \"reason\": \"...\"}}\n"
+                  f"Candidates: {json.dumps([{'i': i, 'title': c['title'], 'href': c['href']} for i, c in enumerate(candidates)])}"
+              )
+              raw = groq_chat(
+                  groq_key,
+                  "You select the single highest-paying survey/task and return valid JSON only.",
+                  prompt,
+              )
+              try:
+                  parsed = json.loads(raw)
+                  idx = int(parsed.get("selected_index", -1))
+                  if 0 <= idx < len(candidates):
+                      chosen = dict(candidates[idx])
+                      chosen["reason"] = str(parsed.get("reason", "Groq highest-rate pick"))
+                      return chosen
+              except Exception:
+                  pass
+              fallback["reason"] = "Heuristic highest-rate fallback"
+              return fallback
+
+          def generate_groq_answers(groq_key: str, questions: list[dict], url: str) -> list[str]:
+              fallback = [q.get("options", [PROFILE["name"]])[0] if q.get("options") else PROFILE["name"] for q in questions]
+              if not groq_key or not questions:
+                  return fallback
+              prompt = (
+                  f"URL: {url}\n"
+                  f"User profile: {json.dumps(PROFILE)}\n"
+                  f"Return ONLY a JSON array of strings matching the order of these fields.\n"
+                  f"For select fields with options, pick the best matching option value or label.\n"
+                  f"{json.dumps(questions)}"
+              )
+              raw = groq_chat(
+                  groq_key,
+                  "Return only a valid JSON array of strings.",
+                  prompt,
+              )
+              try:
+                  parsed = json.loads(raw)
+                  if isinstance(parsed, list) and len(parsed) == len(questions):
+                      return [str(x) for x in parsed]
+              except Exception:
+                  pass
+              return fallback
 
           def detect_otp_needed(page) -> bool:
               body_text = (page.locator("body").inner_text() or "").lower()
-              keywords = ["otp", "verification code", "one-time", "sms code", "enter code", "confirm email"]
-              if any(k in body_text for k in keywords):
+              if any(k in body_text for k in ["otp", "verification code", "one-time", "sms code", "enter code", "confirm email"]):
                   return True
               otp_inputs = page.locator(
                   "input[autocomplete='one-time-code'], input[name*='otp' i], input[id*='otp' i], input[placeholder*='code' i]"
@@ -257,68 +397,84 @@ jobs:
                   loc.nth(i).fill(digits[i])
               return True
 
+          def get_field_label(el, index: int) -> str:
+              try:
+                  label = el.evaluate(
+                      """e => {
+                          if (e.id) {
+                              const lbl = document.querySelector(`label[for="${CSS.escape(e.id)}"]`);
+                              if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+                          }
+                          const parentLbl = e.closest('label');
+                          if (parentLbl && parentLbl.innerText.trim()) return parentLbl.innerText.trim();
+                          return e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.name || e.id || '';
+                      }"""
+                  )
+                  label = re.sub(r"\s+", " ", (label or "").strip())[:120]
+                  if label:
+                      return label
+              except Exception:
+                  pass
+              return f"Field {index + 1}"
+
           def check_relevant_boxes(page) -> list[str]:
-              checked_labels = []
+              checked = []
               boxes = page.locator("input[type='checkbox']:visible")
-              box_count = min(boxes.count(), 12)
-              for i in range(box_count):
+              for i in range(min(boxes.count(), 12)):
                   box = boxes.nth(i)
-                  label = (
-                      box.get_attribute("aria-label")
-                      or box.get_attribute("name")
-                      or box.get_attribute("id")
-                      or f"checkbox_{i + 1}"
-                  ).strip()
-                  try:
-                      parent_text = (box.locator("xpath=ancestor::label[1]").inner_text() or "").strip()
-                      if parent_text:
-                          label = parent_text[:100]
-                  except Exception:
-                      pass
+                  label = get_field_label(box, i)
                   low = label.lower()
-                  if any(bad in low for bad in ["unsubscribe", "opt out", "opt-out", "do not"]):
+                  if any(bad in low for bad in ["unsubscribe", "opt out", "opt-out", "do not sell", "do not share"]):
                       continue
                   try:
                       if not box.is_checked():
-                          box.check()
-                          checked_labels.append(label)
+                          box.check(timeout=5000)
+                          checked.append(label)
                   except Exception:
                       pass
 
-              # Select a visible radio option per group if none is selected
               radios = page.locator("input[type='radio']:visible")
               seen_groups = set()
-              radio_count = min(radios.count(), 20)
-              for i in range(radio_count):
+              for i in range(min(radios.count(), 24)):
                   r = radios.nth(i)
-                  grp = (r.get_attribute("name") or f"radio_group_{i}").strip()
+                  grp = (r.get_attribute("name") or f"radio_{i}").strip()
                   if grp in seen_groups:
                       continue
                   seen_groups.add(grp)
                   try:
-                      group_radios = page.locator(f"input[type='radio'][name='{grp}']:visible")
-                      already = False
-                      for j in range(group_radios.count()):
-                          if group_radios.nth(j).is_checked():
-                              already = True
-                              break
-                      if not already and group_radios.count() > 0:
-                          group_radios.first.check()
-                          checked_labels.append(f"radio:{grp}")
+                      group = page.locator(f"input[type='radio'][name='{grp}']:visible")
+                      if any(group.nth(j).is_checked() for j in range(group.count())):
+                          continue
+                      if group.count() > 0:
+                          group.first.check(timeout=5000)
+                          checked.append(f"radio:{grp}")
                   except Exception:
                       pass
+              return checked
 
-              return checked_labels
-
-          def fill_signup_and_nav(page, creds: dict) -> dict:
+          def enforce_signup_and_nav(page, creds: dict) -> dict:
               filled = []
               email = creds.get("email") or PROFILE["email"]
               password = creds.get("password") or ""
+              username = creds.get("username") or PROFILE["first_name"].lower()
+
+              signup_trigger = page.get_by_role("link", name=re.compile(r"sign up|register|join|create account", re.I))
+              if signup_trigger.count() > 0 and signup_trigger.first.is_visible() and page.locator("input[type='password']:visible").count() == 0:
+                  try:
+                      signup_trigger.first.click(timeout=6000)
+                      page.wait_for_timeout(1500)
+                  except Exception:
+                      pass
 
               email_inputs = page.locator("input[type='email']:visible, input[name*='email' i]:visible")
               if email_inputs.count() > 0:
                   email_inputs.first.fill(email)
                   filled.append("email")
+
+              user_inputs = page.locator("input[name*='user' i]:visible")
+              if user_inputs.count() > 0 and email_inputs.count() == 0:
+                  user_inputs.first.fill(username)
+                  filled.append("username")
 
               pass_inputs = page.locator("input[type='password']:visible")
               if password and pass_inputs.count() > 0:
@@ -337,76 +493,72 @@ jobs:
                   filled.append("name")
 
               checked = check_relevant_boxes(page)
-              if checked:
-                  filled.extend(checked[:4])
 
               nav_clicked = None
-              for label in ["Continue", "Next", "Sign up", "Register", "Create account", "Get started"]:
-                  btn = page.get_by_role("button", name=re.compile(label, re.I))
-                  if btn.count() > 0 and btn.first.is_visible():
-                      btn.first.click()
-                      nav_clicked = label
-                      page.wait_for_timeout(2000)
-                      break
+              if filled or checked:
+                  for label in ["Sign up", "Register", "Create account", "Join", "Continue", "Next", "Get started"]:
+                      btn = page.get_by_role("button", name=re.compile(label, re.I))
+                      if btn.count() > 0 and btn.first.is_visible():
+                          before_url = page.url
+                          btn.first.click(timeout=8000)
+                          page.wait_for_timeout(2500)
+                          nav_clicked = f"{label} ({'navigated' if page.url != before_url else 'same_url'})"
+                          break
 
               return {"filled": filled, "checked": checked, "nav_clicked": nav_clicked}
 
           def collect_questions_and_draft(page, groq_key: str, url: str) -> list[dict]:
-              drafts = []
-              inputs = page.locator("input:visible:not([type='password']):not([type='hidden']), textarea:visible, select:visible")
-              count = min(inputs.count(), 8)
-              questions = []
+              loc = page.locator("input:visible:not([type='password']):not([type='hidden']), textarea:visible, select:visible")
+              count = min(loc.count(), 10)
+              specs = []
               handles = []
               for i in range(count):
-                  el = inputs.nth(i)
-                  label = (
-                      el.get_attribute("aria-label")
-                      or el.get_attribute("placeholder")
-                      or el.get_attribute("name")
-                      or f"Field {i + 1}"
-                  ).strip()
-                  questions.append(label)
-                  handles.append(el)
-
-              answers = generate_groq_answers(groq_key, questions, url)
-              for i, el in enumerate(handles):
-                  ans = answers[i] if i < len(answers) else PROFILE["name"]
+                  el = loc.nth(i)
                   tag = el.evaluate("e => e.tagName.toLowerCase()")
                   itype = (el.get_attribute("type") or "").lower()
+                  label = get_field_label(el, i)
+                  options = []
                   if tag == "select":
-                      try:
-                          opts = el.locator("option")
-                          if opts.count() > 1:
-                              val = opts.nth(1).get_attribute("value")
-                              if val is not None:
-                                  el.select_option(val)
-                                  drafts.append({"question": questions[i], "answer": f"(selected: {val})"})
+                      opts = el.locator("option")
+                      for j in range(min(opts.count(), 12)):
+                          val = (opts.nth(j).get_attribute("value") or "").strip()
+                          txt = (opts.nth(j).inner_text() or "").strip()
+                          if val or txt:
+                              options.append(val or txt)
+                  specs.append({"label": label, "type": itype or tag, "options": options})
+                  handles.append((el, tag, itype))
+
+              answers = generate_groq_answers(groq_key, specs, url)
+              drafts = []
+              for i, (el, tag, itype) in enumerate(handles):
+                  ans = answers[i] if i < len(answers) else PROFILE["name"]
+                  label = specs[i]["label"]
+                  if tag == "select":
+                      opts = specs[i]["options"]
+                      chosen = ""
+                      for cand in [ans] + [o for o in opts if o.lower() not in ("", "select", "choose")]:
+                          try:
+                              el.select_option(value=cand, timeout=3000)
+                              chosen = cand
+                              break
+                          except Exception:
+                              try:
+                                  el.select_option(label=cand, timeout=3000)
+                                  chosen = cand
+                                  break
+                              except Exception:
                                   continue
-                      except Exception:
-                          pass
-                      drafts.append({"question": questions[i], "answer": "(select manually)"})
+                      drafts.append({"question": label, "answer": chosen or "(unchanged)"})
                   elif itype in ("checkbox", "radio"):
-                      try:
-                          low = questions[i].lower()
-                          if itype == "checkbox" and not any(bad in low for bad in ["unsubscribe", "opt out", "opt-out", "do not"]):
-                              if not el.is_checked():
-                                  el.check()
-                                  drafts.append({"question": questions[i], "answer": "(checked)"})
-                                  continue
-                          elif itype == "radio" and not el.is_checked():
-                              el.check()
-                              drafts.append({"question": questions[i], "answer": "(selected)"})
-                              continue
-                      except Exception:
-                          pass
-                      drafts.append({"question": questions[i], "answer": "(checked/existing)"})
+                      drafts.append({"question": label, "answer": "checked" if el.is_checked() else "unchecked"})
                   else:
                       try:
                           if not (el.input_value() or "").strip():
-                              el.fill(ans)
+                              el.fill(ans[:300])
+                          val = (el.input_value() or "").strip()
+                          drafts.append({"question": label, "answer": val[:120] if val else "(unchanged)"})
                       except Exception:
-                          pass
-                      drafts.append({"question": questions[i], "answer": ans})
+                          drafts.append({"question": label, "answer": "(unfillable)"})
               return drafts
 
           def main() -> int:
@@ -420,6 +572,7 @@ jobs:
 
               state = load_state()
               creds_map = load_creds()
+              completed_keys = set(state.get("completed_surveys") or [])
 
               idx = state["index"] % len(TARGETS)
               url = TARGETS[idx]
@@ -429,15 +582,22 @@ jobs:
               summary = {
                   "timestamp": now,
                   "url": url,
+                  "final_url": url,
                   "status": "error",
                   "title": "",
+                  "visible_inputs": 0,
                   "filled": [],
                   "checked": [],
                   "nav_clicked": None,
+                  "selected_survey": None,
+                  "skipped_surveys_count": 0,
                   "otp_requested": False,
                   "otp_applied": False,
+                  "submit_clicked": False,
                   "submitted": False,
                   "auto_submitted": False,
+                  "gated_reason": None,
+                  "screenshots": [],
                   "error": None,
               }
 
@@ -445,75 +605,181 @@ jobs:
                   with sync_playwright() as p:
                       browser = p.chromium.launch(headless=True)
                       context = browser.new_context(
+                          viewport={"width": 412, "height": 915},
                           user_agent=(
                               "Mozilla/5.0 (Linux; Android 14; Mobile) "
                               "AppleWebKit/537.36 (KHTML, like Gecko) "
                               "Chrome/124.0.0.0 Mobile Safari/537.36"
-                          )
+                          ),
                       )
                       page = context.new_page()
                       page.set_default_timeout(20000)
 
                       response = page.goto(url, wait_until="domcontentloaded")
+                      try:
+                          page.wait_for_load_state("networkidle", timeout=8000)
+                      except Exception:
+                          pass
+
                       summary["status"] = f"http_{response.status}" if response else "loaded"
+                      summary["final_url"] = page.url
                       summary["title"] = (page.title() or "").strip()[:120]
 
-                      nav_info = fill_signup_and_nav(page, creds)
-                      summary["filled"] = nav_info["filled"]
-                      summary["checked"] = nav_info["checked"]
-                      summary["nav_clicked"] = nav_info["nav_clicked"]
+                      shot_initial = take_shot(page, f"{idx}_01_loaded")
+                      if shot_initial:
+                          summary["screenshots"].append(shot_initial)
+
+                      signup_info = enforce_signup_and_nav(page, creds)
+                      summary["filled"] = signup_info["filled"]
+                      summary["checked"] = signup_info["checked"]
+                      summary["nav_clicked"] = signup_info["nav_clicked"]
+                      summary["final_url"] = page.url
 
                       if detect_otp_needed(page):
                           summary["otp_requested"] = True
+                          shot_otp = take_shot(page, f"{idx}_02_otp")
+                          if shot_otp:
+                              summary["screenshots"].append(shot_otp)
                           send_telegram(
                               token,
                               chat_id,
-                              f"OTP REQUIRED\nURL: {url}\nCheck SMS, WhatsApp, or email, then reply with the OTP code within 2 minutes.",
+                              f"OTP REQUIRED\nURL: {page.url}\nReply with the OTP code within 2 minutes.",
                           )
+                          send_telegram_photo(token, chat_id, shot_otp, f"OTP screen: {page.url}")
                           reply = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
                           if reply["otp"]:
                               summary["otp_applied"] = fill_otp(page, reply["otp"])
                               page.wait_for_timeout(2000)
 
-                      drafts = collect_questions_and_draft(page, groq_key, url)
-                      preview_lines = "\n".join(f"- {d['question']}: {d['answer']}" for d in drafts[:6]) or "- No extra questions detected"
+                      candidates = discover_surveys(page, completed_keys)
+                      chosen = pick_highest_rate_survey(groq_key, candidates, page.url)
+                      if chosen:
+                          summary["selected_survey"] = chosen
+                          summary["skipped_surveys_count"] = max(0, len(candidates) - 1)
+                          if chosen.get("href") and chosen["href"] != page.url:
+                              try:
+                                  page.goto(chosen["href"], wait_until="domcontentloaded")
+                                  page.wait_for_timeout(2000)
+                              except Exception:
+                                  pass
+                          else:
+                              try:
+                                  target = page.get_by_text(chosen["title"][:40], exact=False)
+                                  if target.count() > 0 and target.first.is_visible():
+                                      target.first.click(timeout=6000)
+                                      page.wait_for_timeout(2000)
+                              except Exception:
+                                  pass
 
-                      approval_text = (
-                          f"FINAL SUBMISSION APPROVAL REQUIRED\n"
-                          f"URL: {url}\n"
-                          f"Status: {summary['status']} | Nav: {summary['nav_clicked'] or 'None'}\n"
-                          f"OTP applied: {summary['otp_applied']} | Checked: {len(summary['checked'])}\n"
-                          f"Drafted answers:\n{preview_lines}\n\n"
-                          f"Tap YES or NO within 2 minutes. No reply = AUTO-SUBMIT."
-                      )
-                      buttons = [
-                          [
-                              {"text": "YES - Submit", "callback_data": "approve_yes"},
-                              {"text": "NO - Hold", "callback_data": "approve_no"},
-                          ]
+                      summary["final_url"] = page.url
+                      summary["visible_inputs"] = page.locator("input:visible, select:visible, textarea:visible").count()
+
+                      drafts = collect_questions_and_draft(page, groq_key, page.url)
+                      shot_draft = take_shot(page, f"{idx}_03_selected_drafted")
+                      if shot_draft:
+                          summary["screenshots"].append(shot_draft)
+
+                      submit_btn = page.get_by_role("button", name=re.compile(r"submit|finish|complete|confirm|sign up", re.I))
+                      has_submit_btn = submit_btn.count() > 0 and submit_btn.first.is_visible()
+
+                      filled_drafts = [
+                          d for d in drafts
+                          if d.get("answer") not in ("", "(unchanged)", "(unfillable)", "unchecked")
                       ]
-                      send_telegram(token, chat_id, approval_text, buttons=buttons)
-                      decision = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
+                      has_real_work = bool(
+                          (summary["filled"] and has_submit_btn)
+                          or (chosen and (filled_drafts or has_submit_btn))
+                          or (len(filled_drafts) >= 2 and has_submit_btn)
+                      )
+                      can_auto_submit = bool(has_submit_btn and (filled_drafts or summary["otp_applied"]))
 
-                      if decision["approved"] is False:
+                      if not has_real_work:
+                          summary["gated_reason"] = "no_real_work"
                           state["pending"] = {
                               "url": url,
+                              "final_url": page.url,
                               "timestamp": now,
+                              "selected_survey": chosen,
                               "drafts": drafts,
-                              "reason": "rejected",
+                              "reason": "gated_no_real_work",
                           }
-                          send_telegram(token, chat_id, f"Held (not submitted): {url}. Draft saved in browser_agent_state.json.")
+                          send_telegram(
+                              token,
+                              chat_id,
+                              f"Gated / Skipped Submit\nURL: {page.url}\nSubmit btn: {has_submit_btn} | Filled drafts: {len(filled_drafts)} | Selected: {bool(chosen)}",
+                          )
+                          send_telegram_photo(token, chat_id, shot_draft or shot_initial, f"Captured view: {page.url}")
                       else:
-                          auto_submit = decision["approved"] is None
-                          submit_btn = page.get_by_role("button", name=re.compile(r"submit|finish|complete|confirm|sign up", re.I))
-                          if submit_btn.count() > 0 and submit_btn.first.is_visible():
-                              submit_btn.first.click()
-                              page.wait_for_timeout(2500)
-                              summary["submitted"] = True
-                          summary["auto_submitted"] = auto_submit
-                          state["pending"] = {}
-                          mode_label = "Auto-submitted (2-min timeout)" if auto_submit else "Submitted (approved)"
-                          send_telegram(token, chat_id, f"{mode_label}: {url}")
+                          chosen_line = (
+                              f"{chosen['title'][:80]} (skipped {summary['skipped_surveys_count']} others)"
+                              if chosen
+                              else "Signup/form only"
+                          )
+                          preview_lines = "\n".join(f"- {d['question']}: {d['answer']}" for d in drafts[:6]) or "- Signup/check fields only"
+                          timeout_note = (
+                              "No reply = AUTO-SUBMIT (gated)."
+                              if can_auto_submit
+                              else "No reply = HOLD (missing fields/OTP)."
+                          )
+                          approval_text = (
+                              f"FINAL SUBMISSION APPROVAL REQUIRED\n"
+                              f"URL: {page.url}\n"
+                              f"Selected task: {chosen_line}\n"
+                              f"Nav: {summary['nav_clicked'] or 'None'} | Checked: {len(summary['checked'])}\n"
+                              f"Drafted:\n{preview_lines}\n\n"
+                              f"Tap YES or NO within 2 minutes. {timeout_note}"
+                          )
+                          buttons = [[
+                              {"text": "YES - Submit", "callback_data": "approve_yes"},
+                              {"text": "NO - Hold", "callback_data": "approve_no"},
+                          ]]
+                          send_telegram(token, chat_id, approval_text, buttons=buttons)
+                          send_telegram_photo(token, chat_id, shot_draft or shot_initial, f"Selected task preview: {page.url}")
+                          decision = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
+
+                          if decision["approved"] is False or (decision["approved"] is None and not can_auto_submit):
+                              reason = "rejected" if decision["approved"] is False else "timeout_gated_hold"
+                              summary["gated_reason"] = reason
+                              state["pending"] = {
+                                  "url": url,
+                                  "final_url": page.url,
+                                  "timestamp": now,
+                                  "selected_survey": chosen,
+                                  "drafts": drafts,
+                                  "reason": reason,
+                              }
+                              send_telegram(token, chat_id, f"Held ({reason}): {page.url}")
+                          else:
+                              auto_submit = decision["approved"] is None
+                              before_url = page.url
+                              if has_submit_btn:
+                                  submit_btn.first.click(timeout=8000)
+                                  page.wait_for_timeout(2500)
+                                  summary["submit_clicked"] = True
+                              shot_after = take_shot(page, f"{idx}_04_after_submit")
+                              if shot_after:
+                                  summary["screenshots"].append(shot_after)
+
+                              body_after = (page.locator("body").inner_text() or "").lower()
+                              url_changed = page.url != before_url
+                              success_text = any(
+                                  k in body_after
+                                  for k in ["thank you", "success", "verified", "registered", "welcome", "submitted"]
+                              )
+                              summary["submitted"] = bool(
+                                  summary["submit_clicked"] and (url_changed or success_text or summary["otp_applied"])
+                              )
+                              summary["auto_submitted"] = auto_submit
+                              state["pending"] = {}
+
+                              if chosen and chosen.get("key") and chosen["key"] not in completed_keys and summary["submitted"]:
+                                  completed_keys.add(chosen["key"])
+                                  state["completed_surveys"] = list(completed_keys)[-200:]
+
+                              mode = "Auto-submitted (2-min timeout)" if auto_submit else "Submitted (approved)"
+                              verified = "verified" if summary["submitted"] else "clicked_unverified"
+                              send_telegram(token, chat_id, f"{mode} [{verified}]: {page.url}")
+                              send_telegram_photo(token, chat_id, shot_after, f"After submit: {page.url}")
 
                       browser.close()
               except Exception as exc:
@@ -539,6 +805,15 @@ jobs:
           SIGNUP_CREDENTIALS_JSON: ${{ secrets.SIGNUP_CREDENTIALS_JSON }}
         run: |
           python -u browser_agent.py
+
+      - name: Upload screenshots artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-agent-screenshots-${{ github.run_id }}
+          path: artifacts_shots/*.png
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Persist browser_agent_state.json
         run: |
