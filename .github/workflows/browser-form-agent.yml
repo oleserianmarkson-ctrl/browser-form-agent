@@ -87,6 +87,7 @@ jobs:
           import os
           import re
           import subprocess
+          import traceback
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -528,55 +529,62 @@ jobs:
               clicked_survey = None
               submit_status = "none"
               gate = "login_required"
+              final_url = url
               shot_path = "artifacts/03_before_submit.png"
+              error_note = ""
 
-              with sync_playwright() as p:
-                  browser = p.chromium.launch(headless=headless)
-                  context = browser.new_context(viewport={"width": 1280, "height": 800})
-                  page = context.new_page()
+              try:
+                  with sync_playwright() as p:
+                      browser = p.chromium.launch(headless=headless)
+                      context = browser.new_context(viewport={"width": 1280, "height": 800})
+                      page = context.new_page()
 
-                  page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                  dismiss_cookie_banner(page)
-                  page.screenshot(path="artifacts/01_loaded.png", full_page=False)
+                      page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                      dismiss_cookie_banner(page)
+                      page.screenshot(path="artifacts/01_loaded.png", full_page=False)
 
-                  creds = find_creds(creds_map, url)
-                  logged_in_flag, nav_note = attempt_login(page, creds, url)
-                  dismiss_cookie_banner(page)
+                      creds = find_creds(creds_map, url)
+                      logged_in_flag, nav_note = attempt_login(page, creds, url)
+                      dismiss_cookie_banner(page)
 
-                  if logged_in_flag:
-                      gate = "ok"
-                      surveys = discover_surveys(page)
-                      completed = set(state.get("completed_surveys", []))
-                      next_survey = next((s for s in surveys if s not in completed), None)
-                      if next_survey and next_survey != page.url:
-                          try:
-                              page.goto(next_survey, wait_until="domcontentloaded", timeout=25000)
-                              dismiss_cookie_banner(page)
-                              clicked_survey = next_survey
-                          except Exception:
-                              pass
+                      if logged_in_flag:
+                          gate = "ok"
+                          surveys = discover_surveys(page)
+                          completed = set(state.get("completed_surveys", []))
+                          next_survey = next((s for s in surveys if s not in completed), None)
+                          if next_survey and next_survey != page.url:
+                              try:
+                                  page.goto(next_survey, wait_until="domcontentloaded", timeout=25000)
+                                  dismiss_cookie_banner(page)
+                                  clicked_survey = next_survey
+                              except Exception:
+                                  pass
 
-                      for _ in range(max_steps):
-                          c = check_boxes_and_radios(page, profile)
-                          a = answer_open_questions(page, profile)
-                          checked_total += c
-                          answered_total += a
-                          moved, status = click_next_or_submit(page, dry_run)
-                          submit_status = status
-                          if moved:
-                              steps_taken += 1
-                              dismiss_cookie_banner(page)
-                          else:
-                              if status == "submitted" and clicked_survey:
-                                  completed.add(clicked_survey)
-                                  state["completed_surveys"] = sorted(completed)[-100:]
-                              break
-                  else:
-                      gate = "login_failed"
+                          for _ in range(max_steps):
+                              c = check_boxes_and_radios(page, profile)
+                              a = answer_open_questions(page, profile)
+                              checked_total += c
+                              answered_total += a
+                              moved, status = click_next_or_submit(page, dry_run)
+                              submit_status = status
+                              if moved:
+                                  steps_taken += 1
+                                  dismiss_cookie_banner(page)
+                              else:
+                                  if status == "submitted" and clicked_survey:
+                                      completed.add(clicked_survey)
+                                      state["completed_surveys"] = sorted(completed)[-100:]
+                                  break
+                      else:
+                          gate = "login_failed"
 
-                  page.screenshot(path=shot_path, full_page=False)
-                  final_url = page.url
-                  browser.close()
+                      page.screenshot(path=shot_path, full_page=False)
+                      final_url = page.url
+                      browser.close()
+              except Exception as exc:
+                  gate = "error"
+                  error_note = f"{type(exc).__name__}: {exc}"
+                  print(traceback.format_exc())
 
               if not override:
                   state["index"] = (int(state.get("index", 0)) + 1) % len(targets)
@@ -597,8 +605,13 @@ jobs:
                   f"Signup nav: {nav_note}\n"
                   f"Gate: {gate}"
               )
+              if error_note:
+                  summary += f"\nError: {error_note[:500]}"
               print(summary)
-              notify_telegram(summary, shot_path)
+              chosen_photo = shot_path if os.path.exists(shot_path) else ("artifacts/01_loaded.png" if os.path.exists("artifacts/01_loaded.png") else None)
+              notify_telegram(summary, chosen_photo)
+              if gate == "error":
+                  raise SystemExit(1)
           EOF
           python browser_agent.py
 
@@ -620,19 +633,22 @@ jobs:
             bot*:*) TOKEN="${TOKEN#bot}" ;;
           esac
 
-          if [ -z "$TOKEN" ] || [ -z "$CHAT_ID" ]; then
-            echo "Telegram fallback skipped: missing token or chat_id"
-            exit 0
-          fi
+          [ -z "$TOKEN" ] || [ -z "$CHAT_ID" ] && exit 0
 
+          MSG="Agent run finished (${GITHUB_WORKFLOW} #${GITHUB_RUN_NUMBER}, job=${GITHUB_JOB}) - fallback notification"
           curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
             -d "chat_id=${CHAT_ID}" \
-            --data-urlencode "text=Agent run finished (${GITHUB_WORKFLOW} #${GITHUB_RUN_NUMBER}, status=${GITHUB_JOB})"
+            --data-urlencode "text=${MSG}"
           echo ""
           if [ -f "artifacts/03_before_submit.png" ]; then
             curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
               -F "chat_id=${CHAT_ID}" \
               -F "photo=@artifacts/03_before_submit.png"
+            echo ""
+          elif [ -f "artifacts/01_loaded.png" ]; then
+            curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
+              -F "chat_id=${CHAT_ID}" \
+              -F "photo=@artifacts/01_loaded.png"
             echo ""
           fi
 
