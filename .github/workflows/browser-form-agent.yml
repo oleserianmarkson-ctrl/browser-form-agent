@@ -82,7 +82,8 @@ jobs:
           )
 
           ALREADY_EXISTS_RE = re.compile(
-              r"(email\s+already\s+exists|already\s+registered|account\s+already\s+exists|user\s+already\s+exists)",
+              r"(email\s+already\s+exists|already\s+registered|account\s+already\s+exists|"
+              r"user\s+already\s+exists|already\s+in\s+use|email\s+is\s+taken|already\s+exists)",
               re.I,
           )
 
@@ -91,6 +92,17 @@ jobs:
               r"checking\s+your\s+browser|cloudflare|ddos-guard|recaptcha|hcaptcha|turnstile|captcha)",
               re.I,
           )
+
+          SITE_HINTS = {
+              "survey-pesa.co.ke": {
+                  "register_paths": ("/registration", "/register", "/signup"),
+                  "login_paths": ("/login", "/signin", "/sign-in"),
+              },
+              "triaba.com": {
+                  "register_paths": ("/ke/Join", "/Join"),
+                  "login_paths": ("/ke/Login", "/Login", "/login"),
+              },
+          }
 
           PROFILE = {
               "name": "Markson Oleserian",
@@ -153,17 +165,32 @@ jobs:
                   return False
               if any(b in cand_host for b in BLOCKED_DOMAINS):
                   return False
-              return cand_host == target_host or cand_host.endswith("." + target_host) or target_host.endswith("." + cand_host)
+              return (
+                  cand_host == target_host
+                  or cand_host.endswith("." + target_host)
+                  or target_host.endswith("." + cand_host)
+              )
 
           def get_site_creds(url: str, creds_map: dict) -> dict:
               host = normalize_host(url)
-              if host in creds_map:
+              if host in creds_map and isinstance(creds_map[host], dict):
                   return creds_map[host]
               for domain, entry in creds_map.items():
+                  if not isinstance(entry, dict):
+                      continue
                   d = domain.lower().lstrip(".")
+                  if d.startswith("www."):
+                      d = d[4:]
                   if host == d or host.endswith("." + d):
                       return entry
               return {}
+
+          def get_site_hints(target_url: str) -> dict:
+              host = normalize_host(target_url)
+              for domain, hints in SITE_HINTS.items():
+                  if host == domain or host.endswith("." + domain):
+                      return hints
+              return {"register_paths": (), "login_paths": ()}
 
           def generate_strong_password(min_len: int = 12, max_len: int = 20, require_special: bool = True) -> str:
               length = max(8, min(max_len, max(min_len, 14)))
@@ -200,9 +227,15 @@ jobs:
                           max_len = max(min_len, int(max_attr))
                       pattern = (pwd.get_attribute("pattern") or "").lower()
                       body_text = (page.locator("body").inner_text() or "").lower()
-                      if "no special" in body_text or "letters and numbers only" in body_text or ("alphanumeric" in body_text and "special" not in body_text):
+                      if (
+                          "no special" in body_text
+                          or "letters and numbers only" in body_text
+                          or ("alphanumeric" in body_text and "special" not in body_text)
+                      ):
                           require_special = False
-                      elif any(k in body_text for k in ["symbol", "special character", "punctuation"]) or any(s in pattern for s in ["@", "#", "$", "!", "%"]):
+                      elif any(k in body_text for k in ["symbol", "special character", "punctuation"]) or any(
+                          s in pattern for s in ["@", "#", "$", "!", "%"]
+                      ):
                           require_special = True
                       m_min = re.search(r"(?:at least|minimum|min)\s*(\d+)\s*(?:characters|chars)", body_text)
                       if m_min:
@@ -364,8 +397,10 @@ jobs:
                   "Accept necessary",
                   "Accept all",
                   "Allow all cookies",
+                  "Reject all",
                   "Agree",
                   "Got it",
+                  "OK",
               ]
               for label in labels:
                   btn = page.get_by_role("button", name=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I))
@@ -494,6 +529,7 @@ jobs:
               if page.locator("input[type='password']:visible").count() > 0:
                   return page, None
 
+              dismiss_cookie_banner(page)
               menu_note = open_mobile_menu_if_needed(page)
               dismiss_cookie_banner(page)
 
@@ -532,11 +568,25 @@ jobs:
                       except Exception:
                           continue
 
+              hints = get_site_hints(target_url)
+              origin = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
+              for path in hints.get("register_paths") or ():
+                  try:
+                      resp = page.goto(urljoin(origin, path), wait_until="domcontentloaded")
+                      page.wait_for_timeout(1200)
+                      dismiss_cookie_banner(page)
+                      if resp and resp.status < 400 and is_same_or_subdomain(page.url, target_url):
+                          if _has_auth_inputs(page):
+                              return page, f"hint_reg:{path}"
+                  except Exception:
+                      continue
+
               return page, menu_note
 
           def navigate_to_surveys_after_signup(page, target_url: str) -> str | None:
               if re.search(r"/(surveys?|tasks?|offers?|dashboard|panel|home|earn)\b", urlparse(page.url).path, re.I):
-                  return None
+                  if urlparse(page.url).path.lower() != "/surveys" or "triaba.com" not in normalize_host(page.url):
+                      return None
 
               survey_nav = page.locator("a:visible, button:visible, [role='menuitem']:visible").filter(
                   has_text=re.compile(r"^\s*(surveys?|available\s+surveys|tasks?|offers?|dashboard|earn)\s*$", re.I)
@@ -553,7 +603,7 @@ jobs:
                       pass
 
               origin = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
-              for path in ("/surveys", "/Survey", "/dashboard", "/Home/Dashboard", "/tasks", "/offers"):
+              for path in ("/dashboard", "/Home/Dashboard", "/tasks", "/offers"):
                   candidate = urljoin(origin, path)
                   try:
                       resp = page.goto(candidate, wait_until="domcontentloaded")
@@ -568,16 +618,32 @@ jobs:
           def detect_account_exists(page) -> bool:
               try:
                   body_text = (page.locator("body").inner_text() or "").strip()
-                  return bool(ALREADY_EXISTS_RE.search(body_text))
+                  if ALREADY_EXISTS_RE.search(body_text):
+                      return True
+                  aria_text = page.evaluate(
+                      """() => Array.from(document.querySelectorAll('[role="alert"], .error, .invalid-feedback, .alert, [class*="error"], [class*="toast"]'))
+                          .map(e => (e.innerText || '').trim())
+                          .join(' ')"""
+                  )
+                  return bool(ALREADY_EXISTS_RE.search(aria_text or ""))
               except Exception:
                   return False
 
-          def attempt_login(page, creds: dict, target_url: str) -> tuple[object, str | None]:
+          def _is_authenticated_dashboard(page) -> bool:
+              path = (urlparse(page.url).path or "").lower()
+              if any(k in path for k in ("/dashboard", "/home/dashboard", "/account", "/panel", "/surveys")):
+                  if not any(k in path for k in ("/registration", "/register", "/login", "/join")):
+                      return True
+              body = (page.locator("body").inner_text() or "").lower()
+              return any(k in body for k in ("logout", "log out", "sign out", "my balance", "available surveys", "payout"))
+
+          def attempt_login(page, creds: dict, target_url: str) -> tuple[object, str | None, bool]:
               email = (creds.get("email") or PROFILE["email"]).strip()
               password = (creds.get("password") or "").strip()
               if not password:
-                  return page, "login_skipped:no_password_in_creds"
+                  return page, "login_skipped:no_password_in_creds", False
 
+              dismiss_cookie_banner(page)
               login_link = page.locator("a:visible, button:visible").filter(
                   has_text=re.compile(r"^\s*(log\s*in|sign\s*in|login)\s*$", re.I)
               )
@@ -587,12 +653,16 @@ jobs:
                       _wait_for_auth_form(page, timeout_ms=4000)
                   except Exception:
                       pass
-              else:
+
+              if not _has_auth_inputs(page) or "registration" in urlparse(page.url).path.lower():
+                  hints = get_site_hints(target_url)
                   origin = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
-                  for path in ("/login", "/signin", "/sign-in", "/account/login"):
+                  paths = tuple(hints.get("login_paths") or ()) + ("/login", "/signin", "/sign-in", "/account/login")
+                  for path in paths:
                       try:
                           resp = page.goto(urljoin(origin, path), wait_until="domcontentloaded")
                           page.wait_for_timeout(1200)
+                          dismiss_cookie_banner(page)
                           if resp and resp.status < 400 and is_same_or_subdomain(page.url, target_url):
                               if _has_auth_inputs(page):
                                   break
@@ -613,11 +683,13 @@ jobs:
                   btn = page.get_by_role("button", name=re.compile(rf"^\s*{label}\s*$", re.I))
                   if btn.count() > 0 and btn.first.is_visible():
                       page, moved = _click_with_popup_guard(page, btn.first, target_url)
-                      page.wait_for_timeout(1800)
+                      page.wait_for_timeout(2000)
                       route = navigate_to_surveys_after_signup(page, target_url)
-                      return page, f"login:{label} ({'navigated' if moved else 'same_url'}){f' -> {route}' if route else ''}"
+                      logged_in = _is_authenticated_dashboard(page)
+                      note = f"login:{label} ({'navigated' if moved else 'same_url'}){f' -> {route}' if route else ''}"
+                      return page, note, logged_in
 
-              return page, "login_form_filled_no_btn"
+              return page, "login_form_filled_no_btn", False
 
           def discover_surveys(page, completed_keys: set[str], target_url: str) -> list[dict]:
               items = page.evaluate(
@@ -851,7 +923,7 @@ jobs:
               clean_user = re.sub(r"[^a-z0-9_]", "", raw_user.lower())[:20] or "markson_ke"
 
               if already_registered and creds.get("password"):
-                  page, login_note = attempt_login(page, creds, target_url)
+                  page, login_note, logged_in = attempt_login(page, creds, target_url)
                   return {
                       "page": page,
                       "filled": ["email", "password"],
@@ -859,6 +931,7 @@ jobs:
                       "nav_clicked": f"pre_registered->{login_note}",
                       "password_generated": False,
                       "registration_done": True,
+                      "logged_in": logged_in,
                   }
 
               page, signup_opened = open_signup_drawer_or_link(page, target_url)
@@ -905,14 +978,15 @@ jobs:
                       if btn.count() > 0 and btn.first.is_visible():
                           page, moved = _click_with_popup_guard(page, btn.first, target_url)
                           page.wait_for_timeout(1800)
-                          submitted_signup = moved
+                          submitted_signup = True
                           nav_clicked = f"{label} ({'navigated' if moved else 'same_url'})"
                           break
 
               registration_done = False
+              logged_in = False
               if detect_account_exists(page):
                   registration_done = True
-                  page, login_note = attempt_login(page, creds, target_url)
+                  page, login_note, logged_in = attempt_login(page, creds, target_url)
                   nav_clicked = f"{nav_clicked} -> {login_note}" if nav_clicked else login_note
               elif submitted_signup and not _has_auth_inputs(page):
                   registration_done = True
@@ -927,6 +1001,7 @@ jobs:
                   "nav_clicked": nav_clicked,
                   "password_generated": password_generated,
                   "registration_done": registration_done,
+                  "logged_in": logged_in,
               }
 
           def collect_questions_and_draft(page, groq_key: str, url: str) -> list[dict]:
@@ -1031,6 +1106,7 @@ jobs:
                   "nav_clicked": None,
                   "password_generated": False,
                   "registration_done": already_registered,
+                  "logged_in": False,
                   "selected_survey": None,
                   "skipped_surveys_count": 0,
                   "otp_channel": None,
@@ -1098,6 +1174,7 @@ jobs:
                       summary["nav_clicked"] = signup_info["nav_clicked"]
                       summary["password_generated"] = signup_info["password_generated"]
                       summary["registration_done"] = signup_info["registration_done"]
+                      summary["logged_in"] = signup_info["logged_in"]
                       summary["final_url"] = page.url
 
                       if summary["registration_done"] and host:
@@ -1219,7 +1296,7 @@ jobs:
                               f"Run Summary (Skipped Submit)\n"
                               f"URL: {page.url}\n"
                               f"Headless: {headless_mode}{fallback_note}\n"
-                              f"Registered: {summary['registration_done']}\n"
+                              f"Registered: {summary['registration_done']} | Logged in: {summary['logged_in']}\n"
                               f"Found: {chosen['title'][:70] if chosen else 'No survey/form found'}\n"
                               f"Questions answered: {summary['questions_answered']} | Checked: {len(summary['checked'])}\n"
                               f"Signup nav: {summary['nav_clicked'] or 'None'} | Submit btn: {has_submit_btn}\n"
