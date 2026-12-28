@@ -42,6 +42,8 @@ jobs:
           import json
           import os
           import re
+          import secrets
+          import string
           import sys
           import time
           from datetime import datetime, timezone
@@ -116,6 +118,52 @@ jobs:
                   if host == d or host.endswith("." + d):
                       return entry
               return {}
+
+          def generate_strong_password(min_len: int = 12, max_len: int = 20, require_special: bool = True) -> str:
+              length = max(8, min(max_len, max(min_len, 14)))
+              upper = string.ascii_uppercase
+              lower = string.ascii_lowercase
+              digits = string.digits
+              special = "@#%!" if require_special else ""
+              alphabet = upper + lower + digits + special
+
+              chars = [
+                  secrets.choice(upper),
+                  secrets.choice(lower),
+                  secrets.choice(digits),
+              ]
+              if require_special:
+                  chars.append(secrets.choice(special))
+              while len(chars) < length:
+                  chars.append(secrets.choice(alphabet))
+              secrets.SystemRandom().shuffle(chars)
+              return "".join(chars)
+
+          def detect_password_policy(page) -> tuple[int, int, bool]:
+              min_len = 12
+              max_len = 20
+              require_special = True
+              try:
+                  pwd = page.locator("input[type='password']:visible").first
+                  if pwd.count() > 0:
+                      min_attr = pwd.get_attribute("minlength")
+                      max_attr = pwd.get_attribute("maxlength")
+                      if min_attr and min_attr.isdigit():
+                          min_len = max(8, int(min_attr))
+                      if max_attr and max_attr.isdigit():
+                          max_len = max(min_len, int(max_attr))
+                      pattern = (pwd.get_attribute("pattern") or "").lower()
+                      body_text = (page.locator("body").inner_text() or "").lower()
+                      if "no special" in body_text or "letters and numbers only" in body_text or ("alphanumeric" in body_text and "special" not in body_text):
+                          require_special = False
+                      elif any(k in body_text for k in ["symbol", "special character", "punctuation"]) or any(s in pattern for s in ["@", "#", "$", "!", "%"]):
+                          require_special = True
+                      m_min = re.search(r"(?:at least|minimum|min)\s*(\d+)\s*(?:characters|chars)", body_text)
+                      if m_min:
+                          min_len = max(min_len, min(32, int(m_min.group(1))))
+              except Exception:
+                  pass
+              return min_len, max_len, require_special
 
           def send_telegram(token: str, chat_id: str, text: str, buttons: list | None = None) -> int | None:
               if not token or not chat_id:
@@ -264,7 +312,6 @@ jobs:
               return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
           def open_signup_drawer_or_link(page) -> str | None:
-              # Click a visible "Sign Up / Register / Join" link, button, or menu item (handles mobile drawers like GeoPoll)
               if page.locator("input[type='password']:visible").count() > 0:
                   return None
 
@@ -483,8 +530,8 @@ jobs:
           def enforce_signup_and_nav(page, creds: dict) -> dict:
               filled = []
               email = creds.get("email") or PROFILE["email"]
-              password = creds.get("password") or ""
-              username = creds.get("username") or PROFILE["first_name"].lower()
+              raw_user = creds.get("username") or f"{PROFILE['first_name']}_{PROFILE['last_name']}"
+              clean_user = re.sub(r"[^a-z0-9_]", "", raw_user.lower())[:20] or "markson_ke"
 
               signup_opened = open_signup_drawer_or_link(page)
 
@@ -493,23 +540,29 @@ jobs:
                   email_inputs.first.fill(email)
                   filled.append("email")
 
-              user_inputs = page.locator("input[name*='user' i]:visible")
-              if user_inputs.count() > 0 and email_inputs.count() == 0:
-                  user_inputs.first.fill(username)
+              user_inputs = page.locator("input[name*='user' i]:visible, input[id*='user' i]:visible")
+              if user_inputs.count() > 0:
+                  user_inputs.first.fill(clean_user)
                   filled.append("username")
 
               pass_inputs = page.locator("input[type='password']:visible")
-              if password and pass_inputs.count() > 0:
+              password_generated = False
+              if pass_inputs.count() > 0:
+                  password = (creds.get("password") or "").strip()
+                  if not password:
+                      min_len, max_len, require_special = detect_password_policy(page)
+                      password = generate_strong_password(min_len, max_len, require_special)
+                      password_generated = True
                   for i in range(min(2, pass_inputs.count())):
                       pass_inputs.nth(i).fill(password)
-                  filled.append("password")
+                  filled.append("password_generated" if password_generated else "password")
 
               phone_inputs = page.locator("input[type='tel']:visible, input[name*='phone' i]:visible, input[name*='mobile' i]:visible")
               if phone_inputs.count() > 0:
                   phone_inputs.first.fill(PROFILE["phone"])
                   filled.append("phone")
 
-              name_inputs = page.locator("input[name*='name' i]:visible")
+              name_inputs = page.locator("input[name*='name' i]:visible:not([name*='user' i]):not([id*='user' i])")
               if name_inputs.count() > 0:
                   name_inputs.first.fill(PROFILE["name"])
                   filled.append("name")
@@ -527,7 +580,12 @@ jobs:
                           nav_clicked = f"{label} ({'navigated' if page.url != before_url else 'same_url'})"
                           break
 
-              return {"filled": filled, "checked": checked, "nav_clicked": nav_clicked}
+              return {
+                  "filled": filled,
+                  "checked": checked,
+                  "nav_clicked": nav_clicked,
+                  "password_generated": password_generated,
+              }
 
           def collect_questions_and_draft(page, groq_key: str, url: str) -> list[dict]:
               loc = page.locator("input:visible:not([type='password']):not([type='hidden']), textarea:visible, select:visible")
@@ -612,6 +670,7 @@ jobs:
                   "filled": [],
                   "checked": [],
                   "nav_clicked": None,
+                  "password_generated": False,
                   "selected_survey": None,
                   "skipped_surveys_count": 0,
                   "otp_requested": False,
@@ -656,6 +715,7 @@ jobs:
                       summary["filled"] = signup_info["filled"]
                       summary["checked"] = signup_info["checked"]
                       summary["nav_clicked"] = signup_info["nav_clicked"]
+                      summary["password_generated"] = signup_info["password_generated"]
                       summary["final_url"] = page.url
 
                       if detect_otp_needed(page):
@@ -750,12 +810,13 @@ jobs:
                               if can_auto_submit
                               else "No reply = HOLD (missing fields/OTP)."
                           )
+                          pwd_note = "auto-generated" if summary["password_generated"] else "from creds/none"
                           approval_text = (
                               f"FINAL SUBMISSION APPROVAL REQUIRED\n"
                               f"URL: {page.url}\n"
                               f"Found: {chosen_line}\n"
                               f"Questions answered: {summary['questions_answered']} | Checked: {len(summary['checked'])}\n"
-                              f"Signup nav: {summary['nav_clicked'] or 'None'}\n"
+                              f"Signup nav: {summary['nav_clicked'] or 'None'} | Password: {pwd_note}\n"
                               f"Drafted:\n{preview_lines}\n\n"
                               f"Tap YES or NO within 2 minutes. {timeout_note}"
                           )
