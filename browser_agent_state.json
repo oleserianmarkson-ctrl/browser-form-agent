@@ -1,5 +1,5 @@
 {
-  "index": 2,
+  "index": 0,
   "runs": [
     {
       "timestamp": "2026-12-28T15:52:33.303292+00:00",
@@ -185,9 +185,44 @@
         "artifacts_shots/1_04_after_submit.png"
       ],
       "error": null
+    },
+    {
+      "timestamp": "2026-12-28T20:13:00.179755+00:00",
+      "url": "https://www.triaba.com/ke/Join",
+      "final_url": "https://www.triaba.com/surveys",
+      "status": "http_200",
+      "title": "Join Triaba Kenya. Sign up today and answer paid surveys",
+      "visible_inputs": 0,
+      "questions_answered": 0,
+      "filled": [],
+      "checked": [],
+      "nav_clicked": "opened:Join (same_url) -> route:/surveys",
+      "password_generated": false,
+      "selected_survey": null,
+      "skipped_surveys_count": 0,
+      "otp_channel": null,
+      "otp_requested": false,
+      "otp_applied": false,
+      "submit_clicked": false,
+      "submitted": false,
+      "auto_submitted": false,
+      "gated_reason": "no_real_work",
+      "screenshots": [
+        "artifacts_shots/2_01_loaded.png",
+        "artifacts_shots/2_03_before_submit.png"
+      ],
+      "error": null
     }
   ],
-  "pending": {},
+  "pending": {
+    "url": "https://www.triaba.com/ke/Join",
+    "final_url": "https://www.triaba.com/surveys",
+    "timestamp": "2026-12-28T20:13:00.179755+00:00",
+    "selected_survey": null,
+    "questions_answered": 0,
+    "drafts": [],
+    "reason": "no_real_work"
+  },
   "last_update_id": 303714993,
   "completed_surveys": []
 }
