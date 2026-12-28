@@ -35,6 +35,11 @@ jobs:
           pip install requests playwright
           python -m playwright install --with-deps chromium
 
+      - name: Install Xvfb for headful fallback
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
+
       - name: Write agent script
         run: |
           cat <<'EOF' > browser_agent.py
@@ -82,6 +87,12 @@ jobs:
               re.I,
           )
 
+          HEADLESS_BLOCK_RE = re.compile(
+              r"(access\s+denied|bot\s+detection|automated\s+access|verify\s+you\s+are\s+human|"
+              r"checking\s+your\s+browser|cloudflare|ddos-guard|recaptcha|hcaptcha|turnstile|captcha)",
+              re.I,
+          )
+
           PROFILE = {
               "name": "Markson Oleserian",
               "first_name": "Markson",
@@ -102,6 +113,7 @@ jobs:
                               data.setdefault("runs", [])
                               data.setdefault("pending", {})
                               data.setdefault("completed_surveys", [])
+                              data.setdefault("registered_domains", [])
                               data.setdefault("last_update_id", 0)
                               return data
                   except Exception as exc:
@@ -111,6 +123,7 @@ jobs:
                   "runs": [],
                   "pending": {},
                   "completed_surveys": [],
+                  "registered_domains": [],
                   "last_update_id": 0,
               }
 
@@ -345,6 +358,41 @@ jobs:
           def survey_key(title: str, href: str) -> str:
               raw = f"{(title or '').strip().lower()}|{(href or '').strip().lower()}"
               return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+          def detect_headless_block(page, status_code: int | None) -> str | None:
+              if status_code in (403, 429, 503):
+                  return f"http_{status_code}"
+              try:
+                  body_text = (page.locator("body").inner_text() or "").strip()
+              except Exception:
+                  body_text = ""
+              if HEADLESS_BLOCK_RE.search(body_text):
+                  return "challenge_or_captcha"
+              if page.locator("iframe[src*='recaptcha' i], iframe[src*='hcaptcha' i], iframe[src*='turnstile' i]").count() > 0:
+                  return "captcha_iframe"
+              return None
+
+          def launch_browser_session(p, headless: bool):
+              args = [
+                  "--no-sandbox",
+                  "--disable-dev-shm-usage",
+                  "--disable-blink-features=AutomationControlled",
+              ]
+              browser = p.chromium.launch(headless=headless, args=args)
+              context = browser.new_context(
+                  viewport={"width": 412, "height": 915},
+                  user_agent=(
+                      "Mozilla/5.0 (Linux; Android 14; Mobile) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/124.0.0.0 Mobile Safari/537.36"
+                  ),
+              )
+              context.add_init_script(
+                  "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+              )
+              page = context.new_page()
+              page.set_default_timeout(20000)
+              return browser, context, page
 
           def _has_auth_inputs(page) -> bool:
               return (
@@ -776,11 +824,22 @@ jobs:
                       pass
               return checked
 
-          def enforce_signup_and_nav(page, creds: dict, target_url: str) -> dict:
+          def enforce_signup_and_nav(page, creds: dict, target_url: str, already_registered: bool) -> dict:
               filled = []
               email = creds.get("email") or PROFILE["email"]
               raw_user = creds.get("username") or f"{PROFILE['first_name']}_{PROFILE['last_name']}"
               clean_user = re.sub(r"[^a-z0-9_]", "", raw_user.lower())[:20] or "markson_ke"
+
+              if already_registered and creds.get("password"):
+                  page, login_note = attempt_login(page, creds, target_url)
+                  return {
+                      "page": page,
+                      "filled": ["email", "password"],
+                      "checked": [],
+                      "nav_clicked": f"pre_registered->{login_note}",
+                      "password_generated": False,
+                      "registration_done": True,
+                  }
 
               page, signup_opened = open_signup_drawer_or_link(page, target_url)
 
@@ -830,12 +889,13 @@ jobs:
                           nav_clicked = f"{label} ({'navigated' if moved else 'same_url'})"
                           break
 
-              if submitted_signup and detect_account_exists(page):
+              registration_done = False
+              if detect_account_exists(page):
+                  registration_done = True
                   page, login_note = attempt_login(page, creds, target_url)
                   nav_clicked = f"{nav_clicked} -> {login_note}" if nav_clicked else login_note
-
-              post_signup_route = None
-              if submitted_signup or (not _has_auth_inputs(page) and signup_opened):
+              elif submitted_signup and not _has_auth_inputs(page):
+                  registration_done = True
                   post_signup_route = navigate_to_surveys_after_signup(page, target_url)
                   if post_signup_route:
                       nav_clicked = f"{nav_clicked or 'signup'} -> {post_signup_route}"
@@ -846,6 +906,7 @@ jobs:
                   "checked": checked,
                   "nav_clicked": nav_clicked,
                   "password_generated": password_generated,
+                  "registration_done": registration_done,
               }
 
           def collect_questions_and_draft(page, groq_key: str, url: str) -> list[dict]:
@@ -926,10 +987,13 @@ jobs:
               state = load_state()
               creds_map = load_creds()
               completed_keys = set(state.get("completed_surveys") or [])
+              registered_domains = set(state.get("registered_domains") or [])
 
               idx = state["index"] % len(TARGETS)
               url = TARGETS[idx]
+              host = normalize_host(url)
               creds = get_site_creds(url, creds_map)
+              already_registered = host in registered_domains
 
               now = datetime.now(timezone.utc).isoformat()
               summary = {
@@ -938,12 +1002,15 @@ jobs:
                   "final_url": url,
                   "status": "error",
                   "title": "",
+                  "headless_used": True,
+                  "headless_fallback_reason": None,
                   "visible_inputs": 0,
                   "questions_answered": 0,
                   "filled": [],
                   "checked": [],
                   "nav_clicked": None,
                   "password_generated": False,
+                  "registration_done": already_registered,
                   "selected_survey": None,
                   "skipped_surveys_count": 0,
                   "otp_channel": None,
@@ -959,17 +1026,8 @@ jobs:
 
               try:
                   with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True)
-                      context = browser.new_context(
-                          viewport={"width": 412, "height": 915},
-                          user_agent=(
-                              "Mozilla/5.0 (Linux; Android 14; Mobile) "
-                              "AppleWebKit/537.36 (KHTML, like Gecko) "
-                              "Chrome/124.0.0.0 Mobile Safari/537.36"
-                          ),
-                      )
-                      page = context.new_page()
-                      page.set_default_timeout(20000)
+                      headless_mode = True
+                      browser, context, page = launch_browser_session(p, headless=True)
 
                       response = page.goto(url, wait_until="domcontentloaded")
                       try:
@@ -977,7 +1035,32 @@ jobs:
                       except Exception:
                           pass
 
-                      summary["status"] = f"http_{response.status}" if response else "loaded"
+                      status_code = response.status if response else None
+                      block_reason = detect_headless_block(page, status_code)
+                      if block_reason:
+                          summary["headless_fallback_reason"] = block_reason
+                          try:
+                              browser.close()
+                          except Exception:
+                              pass
+                          headless_mode = False
+                          try:
+                              browser, context, page = launch_browser_session(p, headless=False)
+                              response = page.goto(url, wait_until="domcontentloaded")
+                              try:
+                                  page.wait_for_load_state("networkidle", timeout=8000)
+                              except Exception:
+                                  pass
+                              status_code = response.status if response else None
+                          except Exception as exc:
+                              summary["headless_fallback_reason"] = f"{block_reason}:headful_unavailable({exc})"
+                              headless_mode = True
+                              browser, context, page = launch_browser_session(p, headless=True)
+                              response = page.goto(url, wait_until="domcontentloaded")
+                              status_code = response.status if response else None
+
+                      summary["headless_used"] = headless_mode
+                      summary["status"] = f"http_{status_code}" if status_code else "loaded"
                       summary["final_url"] = page.url
                       summary["title"] = (page.title() or "").strip()[:120]
 
@@ -985,13 +1068,18 @@ jobs:
                       if shot_initial:
                           summary["screenshots"].append(shot_initial)
 
-                      signup_info = enforce_signup_and_nav(page, creds, url)
+                      signup_info = enforce_signup_and_nav(page, creds, url, already_registered)
                       page = signup_info["page"]
                       summary["filled"] = signup_info["filled"]
                       summary["checked"] = signup_info["checked"]
                       summary["nav_clicked"] = signup_info["nav_clicked"]
                       summary["password_generated"] = signup_info["password_generated"]
+                      summary["registration_done"] = signup_info["registration_done"]
                       summary["final_url"] = page.url
+
+                      if summary["registration_done"] and host:
+                          registered_domains.add(host)
+                          state["registered_domains"] = sorted(registered_domains)
 
                       if detect_otp_needed(page):
                           channel = detect_otp_channel(page)
@@ -1014,34 +1102,45 @@ jobs:
                           reply = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
                           if reply["otp"]:
                               summary["otp_applied"] = fill_and_submit_otp(page, reply["otp"])
+                              summary["registration_done"] = True
+                              if host:
+                                  registered_domains.add(host)
+                                  state["registered_domains"] = sorted(registered_domains)
                               post_otp_route = navigate_to_surveys_after_signup(page, url)
                               if post_otp_route:
                                   summary["nav_clicked"] = f"{summary['nav_clicked'] or 'otp'} -> {post_otp_route}"
 
-                      candidates = discover_surveys(page, completed_keys, url)
-                      chosen = pick_highest_rate_survey(groq_key, candidates, page.url)
-                      if chosen:
-                          summary["selected_survey"] = chosen
-                          summary["skipped_surveys_count"] = max(0, len(candidates) - 1)
-                          if chosen.get("href") and chosen["href"] != page.url and is_same_or_subdomain(chosen["href"], url):
-                              try:
-                                  page.goto(chosen["href"], wait_until="domcontentloaded")
-                                  page.wait_for_timeout(2000)
-                              except Exception:
-                                  pass
-                          else:
-                              try:
-                                  target = page.get_by_text(chosen["title"][:40], exact=False)
-                                  if target.count() > 0 and target.first.is_visible():
-                                      target.first.click(timeout=6000)
+                      candidates = []
+                      chosen = None
+                      drafts = []
+                      if summary["registration_done"]:
+                          candidates = discover_surveys(page, completed_keys, url)
+                          chosen = pick_highest_rate_survey(groq_key, candidates, page.url)
+                          if chosen:
+                              summary["selected_survey"] = chosen
+                              summary["skipped_surveys_count"] = max(0, len(candidates) - 1)
+                              if chosen.get("href") and chosen["href"] != page.url and is_same_or_subdomain(chosen["href"], url):
+                                  try:
+                                      page.goto(chosen["href"], wait_until="domcontentloaded")
                                       page.wait_for_timeout(2000)
-                              except Exception:
-                                  pass
+                                  except Exception:
+                                      pass
+                              else:
+                                  try:
+                                      target = page.get_by_text(chosen["title"][:40], exact=False)
+                                      if target.count() > 0 and target.first.is_visible():
+                                          target.first.click(timeout=6000)
+                                          page.wait_for_timeout(2000)
+                                  except Exception:
+                                      pass
 
-                      summary["final_url"] = page.url
-                      summary["visible_inputs"] = page.locator("input:visible, select:visible, textarea:visible").count()
+                          summary["final_url"] = page.url
+                          summary["visible_inputs"] = page.locator("input:visible, select:visible, textarea:visible").count()
+                          drafts = collect_questions_and_draft(page, groq_key, page.url)
+                      else:
+                          summary["final_url"] = page.url
+                          summary["visible_inputs"] = page.locator("input:visible, select:visible, textarea:visible").count()
 
-                      drafts = collect_questions_and_draft(page, groq_key, page.url)
                       filled_drafts = [
                           d for d in drafts
                           if d.get("answer") not in ("", "(unchanged)", "(unfillable)", "unchecked")
@@ -1059,17 +1158,26 @@ jobs:
 
                       has_real_work = bool(
                           on_target_host
+                          and summary["registration_done"]
                           and (
-                              (summary["filled"] and has_submit_btn)
-                              or (chosen and (non_select_drafts or has_submit_btn))
+                              (chosen and (non_select_drafts or has_submit_btn))
                               or (len(non_select_drafts) >= 2 and has_submit_btn)
                               or summary["otp_applied"]
                           )
                       )
-                      can_auto_submit = bool(on_target_host and has_submit_btn and (non_select_drafts or summary["otp_applied"]))
+                      can_auto_submit = bool(
+                          on_target_host
+                          and summary["registration_done"]
+                          and has_submit_btn
+                          and (non_select_drafts or summary["otp_applied"])
+                      )
 
                       if not has_real_work:
-                          summary["gated_reason"] = "off_host_or_no_real_work" if not on_target_host else "no_real_work"
+                          summary["gated_reason"] = (
+                              "registration_required"
+                              if not summary["registration_done"]
+                              else ("off_host_or_no_real_work" if not on_target_host else "no_real_work")
+                          )
                           state["pending"] = {
                               "url": url,
                               "final_url": page.url,
@@ -1079,9 +1187,16 @@ jobs:
                               "drafts": drafts,
                               "reason": summary["gated_reason"],
                           }
+                          fallback_note = (
+                              f" (fallback: {summary['headless_fallback_reason']})"
+                              if summary["headless_fallback_reason"]
+                              else ""
+                          )
                           skip_summary = (
                               f"Run Summary (Skipped Submit)\n"
                               f"URL: {page.url}\n"
+                              f"Headless: {headless_mode}{fallback_note}\n"
+                              f"Registered: {summary['registration_done']}\n"
                               f"Found: {chosen['title'][:70] if chosen else 'No survey/form found'}\n"
                               f"Questions answered: {summary['questions_answered']} | Checked: {len(summary['checked'])}\n"
                               f"Signup nav: {summary['nav_clicked'] or 'None'} | Submit btn: {has_submit_btn}\n"
@@ -1093,9 +1208,9 @@ jobs:
                           chosen_line = (
                               f"{chosen['title'][:80]} (skipped {summary['skipped_surveys_count']} others)"
                               if chosen
-                              else "Signup/form only"
+                              else "Survey/form only"
                           )
-                          preview_lines = "\n".join(f"- {d['question']}: {d['answer']}" for d in filled_drafts[:6]) or "- Signup/check fields only"
+                          preview_lines = "\n".join(f"- {d['question']}: {d['answer']}" for d in filled_drafts[:6]) or "- Survey fields only"
                           timeout_note = (
                               "No reply = AUTO-SUBMIT (gated)."
                               if can_auto_submit
@@ -1105,6 +1220,7 @@ jobs:
                           approval_text = (
                               f"FINAL SUBMISSION APPROVAL REQUIRED\n"
                               f"URL: {page.url}\n"
+                              f"Headless: {headless_mode}\n"
                               f"Found: {chosen_line}\n"
                               f"Questions answered: {summary['questions_answered']} | Checked: {len(summary['checked'])}\n"
                               f"Signup nav: {summary['nav_clicked'] or 'None'} | Password: {pwd_note}\n"
@@ -1191,7 +1307,7 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           SIGNUP_CREDENTIALS_JSON: ${{ secrets.SIGNUP_CREDENTIALS_JSON }}
         run: |
-          python -u browser_agent.py
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" python -u browser_agent.py
 
       - name: Upload screenshots artifact
         if: always()
