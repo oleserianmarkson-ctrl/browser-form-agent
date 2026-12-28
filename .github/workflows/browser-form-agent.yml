@@ -5,569 +5,194 @@ on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
-    inputs:
-      target_url:
-        description: "Optional override URL (if blank, rotates next M-Pesa queue URL)"
-        required: false
-        default: ""
-
-concurrency:
-  group: browser-form-agent
-  cancel-in-progress: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: browser-form-agent-run
+  cancel-in-progress: false
+
 jobs:
   run-browser-agent:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: |
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
           pip install requests playwright
           python -m playwright install --with-deps chromium
-      - name: Write agent
+
+      - name: Write agent script
         run: |
           cat <<'EOF' > browser_agent.py
           import json
           import os
-          import random
-          from pathlib import Path
+          import sys
+          from datetime import datetime, timezone
           from urllib.parse import urlparse
           import requests
           from playwright.sync_api import sync_playwright
 
-          TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-          CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
-          GROQ = os.getenv("GROQ_API_KEY", "")
-          OR = os.getenv("OPENROUTER_API_KEY", "")
-          TARGET = os.getenv("TARGET_URL", "").strip()
-          SIGNUP_CREDS_RAW = os.getenv("SIGNUP_CREDENTIALS_JSON", "").strip()
-
-          API = f"https://api.telegram.org/bot{TOKEN}"
-          STATE = Path("browser_agent_state.json")
-
-          ROTATION_URLS = [
-              "https://m.geopoll.com/",
-              "https://app.survey-pesa.co.ke/",
+          STATE_FILE = "browser_agent_state.json"
+          TARGETS = [
+              "https://m.geopoll.com",
+              "https://app.survey-pesa.co.ke",
               "https://www.triaba.com/ke/Join",
           ]
 
-          DEFAULT_PROFILE = {
-              "full_name": "Markson Oleserian",
+          PROFILE = {
+              "name": "Markson Oleserian",
               "email": "oleserianmarkson@gmail.com",
               "phone": "+254140270919",
-              "whatsapp": "+254140270919",
-              "age": "22",
-              "country": "Kenya",
-              "county": "Bungoma",
-              "city": "Kapsogom / Mount Elgon",
-              "occupation": "Student",
-              "language": "English, Kiswahili",
-              "research_roles": "Independent researcher, assistive-technology builder",
-              "tech_focus": "Developing apps for people with disabilities (including accessibility projects like Blind Academy)",
-              "medical_research": "Health and medicine research, public-health literacy",
-              "history_strengths": "History research, regional and global historical analysis",
-              "bio_summary": (
-                  "Student and researcher in Kenya building accessible apps for disabled users "
-                  "(such as Blind Academy), with active research interests in medicine and history."
-              ),
+              "location": "Kapsogom, Bungoma County, Kenya",
+              "focus": ["assistive technology", "medicine", "history"],
           }
 
-          DEFAULT_PAYMENT = {
-              "preferred_method": "mpesa",
-              "mpesa_number": "+254140270919",
-              "airtime_number": "+254140270919",
-              "airtime_network": "Safaricom",
-              "delivery_notes": "M-Pesa only: +254140270919 (Safaricom)",
-          }
-
-          BLOCKED_SUBSTRINGS = (
-              "password", "otp", "cvv", "card number", "national id",
-              "passport", "kra pin", "mpesa pin", "pin", "secret", "token",
-          )
-
-          SIGNUP_CREDS = {}
-          if SIGNUP_CREDS_RAW:
-              try:
-                  SIGNUP_CREDS = json.loads(SIGNUP_CREDS_RAW)
-              except Exception:
-                  SIGNUP_CREDS = {}
-
-          def load_state():
-              if STATE.exists():
+          def load_state() -> dict:
+              if os.path.exists(STATE_FILE):
                   try:
-                      d = json.loads(STATE.read_text(encoding="utf-8"))
-                      d.setdefault("offset", 0)
-                      d.setdefault("url_cursor", 0)
-                      profile = {**DEFAULT_PROFILE, **(d.get("profile") or {})}
-                      profile["occupation"] = "Student"
-                      d["profile"] = profile
-                      payment = {**DEFAULT_PAYMENT, **(d.get("payment") or {})}
-                      payment["preferred_method"] = "mpesa"
-                      d["payment"] = payment
-                      d.setdefault("jobs", {})
-                      d.setdefault("next_id", 1)
-                      return d
-                  except Exception:
-                      pass
-              return {
-                  "offset": 0,
-                  "url_cursor": 0,
-                  "profile": dict(DEFAULT_PROFILE),
-                  "payment": dict(DEFAULT_PAYMENT),
-                  "jobs": {},
-                  "next_id": 1,
-              }
+                      with open(STATE_FILE, "r", encoding="utf-8") as f:
+                          data = json.load(f)
+                          if isinstance(data, dict):
+                              data.setdefault("index", 0)
+                              data.setdefault("runs", [])
+                              return data
+                  except Exception as exc:
+                      print(f"Warning: failed to parse {STATE_FILE}: {exc}", file=sys.stderr)
+              return {"index": 0, "runs": []}
 
-          state = load_state()
+          def save_state(state: dict) -> None:
+              with open(STATE_FILE, "w", encoding="utf-8") as f:
+                  json.dump(state, f, indent=2)
+                  f.write("\n")
 
-          def save_state():
-              tmp = STATE.with_suffix(".tmp")
-              tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-              tmp.replace(STATE)
-
-          def tg(method, payload=None):
-              r = requests.post(f"{API}/{method}", json=payload or {}, timeout=20)
-              r.raise_for_status()
-              data = r.json()
-              if not data.get("ok"):
-                  raise RuntimeError(str(data))
-              return data["result"]
-
-          def send(text, markup=None):
-              chunks = [text[i:i + 3900] for i in range(0, max(len(text), 1), 3900)]
-              for idx, chunk in enumerate(chunks):
-                  p = {"chat_id": CHAT_ID, "text": chunk, "disable_web_page_preview": True}
-                  if markup and idx == len(chunks) - 1:
-                      p["reply_markup"] = markup
-                  tg("sendMessage", p)
-
-          def send_photo(path, caption=""):
-              p = Path(path)
-              if p.exists():
-                  with p.open("rb") as f:
-                      r = requests.post(
-                          f"{API}/sendPhoto",
-                          data={"chat_id": CHAT_ID, "caption": caption[:1000]},
-                          files={"photo": f},
-                          timeout=30,
-                      )
-                      r.raise_for_status()
-
-          def keyboard(jid):
-              return {
-                  "inline_keyboard": [[
-                      {"text": "✅ Yes, submit now", "callback_data": f"yes:{jid}"},
-                      {"text": "❌ No, cancel", "callback_data": f"no:{jid}"},
-                  ]]
-              }
-
-          def llm(prompt):
-              if GROQ:
-                  r = requests.post(
-                      "https://api.groq.com/openai/v1/chat/completions",
-                      headers={"Authorization": f"Bearer {GROQ}"},
-                      json={
-                          "model": "openai/gpt-oss-20b",
-                          "messages": [{"role": "user", "content": prompt}],
-                          "temperature": 0.2,
-                      },
-                      timeout=30,
-                  )
-              elif OR:
-                  r = requests.post(
-                      "https://openrouter.ai/api/v1/chat/completions",
-                      headers={"Authorization": f"Bearer {OR}"},
-                      json={
-                          "model": "meta-llama/llama-3.3-70b-instruct:free",
-                          "messages": [{"role": "user", "content": prompt}],
-                          "temperature": 0.2,
-                      },
-                      timeout=35,
-                  )
-              else:
-                  raise RuntimeError("No LLM key")
-              r.raise_for_status()
-              return r.json()["choices"][0]["message"]["content"].strip().strip('"')
-
-          def draft(label, options=None):
-              prof = state["profile"]
-              pay = state["payment"]
-              return llm(
-                  f"Answer truthfully using M-Pesa only; no invented IDs or passwords. "
-                  f"{'Pick best choice verbatim.' if options else 'Output only value.'}\n"
-                  f"Field:{label}\nChoices:{options}\nProfile:{json.dumps(prof)}\nPayment:{json.dumps(pay)}"
-              )
-
-          def guess(label):
-              l = label.lower()
-              prof = state["profile"]
-              pay = state["payment"]
-              if "mpesa" in l or "m-pesa" in l or "payout" in l or "payment" in l:
-                  return pay.get("mpesa_number")
-              if "whatsapp" in l:
-                  return prof.get("whatsapp")
-              if any(x in l for x in ("phone", "mobile", "tel")):
-                  return prof.get("phone")
-              if "email" in l:
-                  return prof.get("email")
-              if "name" in l:
-                  return prof.get("full_name")
-              if "age" in l:
-                  return prof.get("age")
-              if "county" in l:
-                  return prof.get("county")
-              if any(x in l for x in ("city", "town", "location")):
-                  return prof.get("city")
-              if "country" in l:
-                  return prof.get("country")
-              if any(x in l for x in ("occupation", "job", "profession")):
-                  return "Student"
-              if "language" in l:
-                  return prof.get("language")
-              if any(x in l for x in ("disability", "assistive", "accessibility", "blind")):
-                  return prof.get("tech_focus")
-              if any(x in l for x in ("health", "medical", "medicine", "clinical")):
-                  return prof.get("medical_research")
-              if "history" in l or "historical" in l:
-                  return prof.get("history_strengths")
-              if any(x in l for x in ("research", "bio", "about", "background", "interests")):
-                  return prof.get("bio_summary")
-              return None
-
-          def blocked(label):
-              return any(x in label.lower() for x in BLOCKED_SUBSTRINGS)
-
-          def label_of(page, el, fallback):
-              for a in ("aria-label", "placeholder", "name", "id"):
-                  v = (el.get_attribute(a) or "").strip()
-                  if v:
-                      if a == "id":
-                          lb = page.locator(f'label[for="{v}"]')
-                          if lb.count() and lb.first.inner_text().strip():
-                              return lb.first.inner_text().strip()
-                      return v
-              return fallback
-
-          def unique_key(base, seen_counts):
-              cnt = seen_counts.get(base, 0) + 1
-              seen_counts[base] = cnt
-              return base if cnt == 1 else f"{base} #{cnt}"
-
-          def get_site_creds(url):
-              host = (urlparse(url).netloc or "").lower().removeprefix("www.")
-              if host in SIGNUP_CREDS:
-                  return SIGNUP_CREDS[host]
-              for domain, creds in SIGNUP_CREDS.items():
-                  if host.endswith("." + domain.lower()):
-                      return creds
-              return None
-
-          def fill_signup_fields(page, url, filled):
-              creds = get_site_creds(url)
-              if not creds:
-                  return
-              email = (creds.get("email") or "").strip()
-              password = (creds.get("password") or "").strip()
-              if email:
-                  email_box = page.locator('input[type="email"], input[name*="email" i], input[id*="email" i]').first
-                  if email_box.count() and email_box.is_visible() and email_box.is_enabled():
-                      email_box.scroll_into_view_if_needed()
-                      email_box.fill(email)
-                      filled["signup_email"] = email
-              if password:
-                  pw_boxes = page.locator('input[type="password"]')
-                  for i in range(min(pw_boxes.count(), 2)):
-                      box = pw_boxes.nth(i)
-                      if box.is_visible() and box.is_enabled():
-                          box.scroll_into_view_if_needed()
-                          box.fill(password)
-                  filled["signup_password"] = "•••••••• (from secret)"
-
-          def fill(page, saved, filled):
-              seen_counts = {}
-              fields = page.locator(
-                  'input:not([type="hidden"]):not([type="submit"]):not([type="button"])'
-                  ':not([type="password"]):not([type="radio"]):not([type="checkbox"]):not([type="file"]), textarea'
-              )
-              for i in range(min(fields.count(), 25)):
-                  el = fields.nth(i)
-                  if not el.is_visible() or not el.is_enabled():
-                      continue
-                  raw_lab = label_of(page, el, f"field_{i+1}")
-                  if blocked(raw_lab):
-                      continue
-                  key = unique_key(raw_lab, seen_counts)
-                  val = (saved or {}).get(key) or (saved or {}).get(raw_lab) or guess(raw_lab)
-                  if not val:
-                      try:
-                          val = draft(raw_lab)
-                      except Exception:
-                          val = ""
-                  if val:
-                      el.scroll_into_view_if_needed()
-                      el.click()
-                      el.fill("")
-                      el.type(str(val), delay=random.randint(25, 70))
-                      filled[key] = str(val)
-
-              sels = page.locator("select")
-              for i in range(min(sels.count(), 15)):
-                  sel = sels.nth(i)
-                  if not sel.is_visible() or not sel.is_enabled():
-                      continue
-                  raw_lab = label_of(page, sel, f"select_{i+1}")
-                  if blocked(raw_lab):
-                      continue
-                  key = unique_key(raw_lab, seen_counts)
-                  opts = [o.inner_text().strip() for o in sel.locator("option").all() if o.inner_text().strip()]
-                  if not opts:
-                      continue
-                  choice = (saved or {}).get(key) or (saved or {}).get(raw_lab) or guess(raw_lab)
-                  match = next((o for o in opts if choice and str(choice).lower() in o.lower()), None)
-                  if not match:
-                      try:
-                          pick = draft(raw_lab, opts)
-                          match = next((o for o in opts if pick.lower() in o.lower()), opts[0])
-                      except Exception:
-                          match = opts[0]
-                  sel.select_option(label=match)
-                  filled[key] = match
-
-              radios = page.locator('input[type="radio"]')
-              seen_groups = set()
-              for i in range(min(radios.count(), 30)):
-                  raw_name = radios.nth(i).get_attribute("name") or f"radio_{i}"
-                  if raw_name in seen_groups:
-                      continue
-                  seen_groups.add(raw_name)
-                  if blocked(raw_name):
-                      continue
-                  key = unique_key(raw_name, seen_counts)
-                  group = page.locator(f'input[type="radio"][name="{raw_name}"]')
-                  opts = []
-                  for j in range(group.count()):
-                      rid = group.nth(j).get_attribute("id")
-                      txt = ""
-                      if rid:
-                          lb = page.locator(f'label[for="{rid}"]')
-                          if lb.count():
-                              txt = lb.first.inner_text().strip()
-                      opts.append(txt or group.nth(j).get_attribute("value") or f"opt_{j}")
-                  choice = (saved or {}).get(key) or (saved or {}).get(raw_name) or guess(raw_name)
-                  idx = 0
-                  if choice:
-                      idx = next((j for j, o in enumerate(opts) if str(choice).lower() in o.lower()), 0)
-                  else:
-                      try:
-                          pick = draft(raw_name, opts)
-                          idx = next((j for j, o in enumerate(opts) if pick.lower() in o.lower()), 0)
-                      except Exception:
-                          idx = 0
-                  target = group.nth(idx)
-                  if target.is_visible() and target.is_enabled():
-                      target.scroll_into_view_if_needed()
-                      target.check()
-                      filled[key] = opts[idx]
-
-          def stage(url, saved=None, submit=False):
-              filled = {}
-              shot = Path("preview_job.png")
-              submitted = False
-              blocker = None
-              steps = 0
-              with sync_playwright() as p:
-                  b = p.chromium.launch(headless=True)
-                  page = b.new_context(viewport={"width": 1280, "height": 800}).new_page()
-                  page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                  page.wait_for_timeout(1500)
-                  body = (page.inner_text("body") or "").lower()
-                  blocker = next(
-                      (m for m in ("verify you are human", "captcha", "cf-challenge", "turnstile", "access denied") if m in body),
-                      None,
-                  )
-                  for step in range(4):
-                      steps = step + 1
-                      fill_signup_fields(page, url, filled)
-                      fill(page, saved, filled)
-                      nxt = page.locator('button:has-text("Next"), button:has-text("Continue")')
-                      if nxt.count() and nxt.first.is_visible():
-                          nxt.first.click()
-                          page.wait_for_timeout(1500)
-                      else:
-                          break
-                  page.screenshot(path=str(shot))
-                  if submit and not blocker:
-                      btn = page.locator('button[type="submit"], input[type="submit"], button:has-text("Submit"), button:has-text("Send")')
-                      if btn.count() and btn.first.is_visible():
-                          btn.first.scroll_into_view_if_needed()
-                          btn.first.click()
-                          page.wait_for_timeout(2500)
-                          page.screenshot(path=str(shot))
-                          submitted = True
-                  title = page.title()
-                  b.close()
-              return {
-                  "title": title,
-                  "filled": filled,
-                  "submitted": submitted,
-                  "steps": steps,
-                  "blocker": blocker,
-                  "screenshot": shot,
-              }
-
-          def create_job(url):
+          def load_creds() -> dict:
+              raw = os.environ.get("SIGNUP_CREDENTIALS_JSON", "").strip()
+              if not raw:
+                  return {}
               try:
-                  res = stage(url)
-              except Exception as e:
-                  send(f"Failed to stage {url}: {type(e).__name__}: {e}")
+                  parsed = json.loads(raw)
+                  return parsed if isinstance(parsed, dict) else {}
+              except Exception as exc:
+                  print(f"Warning: invalid SIGNUP_CREDENTIALS_JSON: {exc}", file=sys.stderr)
+                  return {}
+
+          def get_site_creds(url: str, creds_map: dict) -> dict:
+              host = (urlparse(url).hostname or "").lower()
+              if host.startswith("www."):
+                  host = host[4:]
+              if host in creds_map:
+                  return creds_map[host]
+              for domain, entry in creds_map.items():
+                  d = domain.lower().lstrip(".")
+                  if host == d or host.endswith("." + d):
+                      return entry
+              return {}
+
+          def send_telegram(token: str, chat_id: str, text: str) -> None:
+              if not token or not chat_id:
+                  print("Warning: missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", file=sys.stderr)
                   return
-              jid = str(state["next_id"])
-              state["next_id"] += 1
-              state["jobs"][jid] = {
+              resp = requests.post(
+                  f"https://api.telegram.org/bot{token}/sendMessage",
+                  json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+                  timeout=20,
+              )
+              if not resp.ok:
+                  print(f"Telegram send failed ({resp.status_code}): {resp.text}", file=sys.stderr)
+
+          def inspect_page(url: str, creds: dict) -> dict:
+              result = {
                   "url": url,
-                  "title": res["title"],
-                  "answers": res["filled"],
-                  "status": "blocked" if res["blocker"] else "pending",
+                  "title": "",
+                  "status": "error",
+                  "inputs_found": 0,
+                  "has_creds": bool(creds.get("email") or creds.get("password")),
+                  "error": None,
               }
-              save_state()
-              lines = [
-                  f"Job {jid} staged ({res['steps']} step(s)) — CONFIRM SUBMISSION?",
-                  f"Page: {res['title']}",
-                  f"URL: {url}",
-              ]
-              if res["blocker"]:
-                  lines.append(f"⚠️ Manual gate detected ({res['blocker']}). Auto-submit is paused; finish in your browser.")
-              lines.append("")
-              lines += [f"• {k}: {v}" for k, v in res["filled"].items()] or ["No fillable fields detected."]
-              markup = None if res["blocker"] else keyboard(jid)
-              send("\n".join(lines), markup)
-              send_photo(res["screenshot"], f"Job {jid} preview")
-
-          def resolve(jid, approve):
-              job = state["jobs"].get(jid)
-              if not job:
-                  send("Job ID not found.")
-                  return
-              if job["status"] != "pending":
-                  send(f"Job {jid} is already {job['status']}.")
-                  return
-              if not approve:
-                  job["status"] = "cancelled"
-                  save_state()
-                  send(f"❌ Job {jid} cancelled.")
-                  return
               try:
-                  res = stage(job["url"], job["answers"], submit=True)
-                  if res["blocker"]:
-                      job["status"] = "blocked"
-                      save_state()
-                      send_photo(res["screenshot"], f"Job {jid} blocked screen")
-                      send(f"⚠️ Job {jid} hit a manual gate ({res['blocker']}). Submission was skipped.")
-                      return
-                  job["status"] = "submitted" if res["submitted"] else "approved_no_submit_button"
-                  save_state()
-                  send_photo(res["screenshot"], f"Job {jid} final screen")
-                  send(f"✅ Job {jid} submitted." if res["submitted"] else f"⚠️ Job {jid} refilled, no Submit button found.")
-              except Exception as e:
-                  send(f"Submit failed Job {jid}: {type(e).__name__}: {e}")
+                  with sync_playwright() as p:
+                      browser = p.chromium.launch(headless=True)
+                      context = browser.new_context(
+                          user_agent=(
+                              "Mozilla/5.0 (Linux; Android 14; Mobile) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/124.0.0.0 Mobile Safari/537.36"
+                          )
+                      )
+                      page = context.new_page()
+                      page.set_default_timeout(20000)
+                      response = page.goto(url, wait_until="domcontentloaded")
+                      result["title"] = (page.title() or "").strip()[:120]
+                      inputs = page.locator("input:visible, select:visible, textarea:visible")
+                      result["inputs_found"] = inputs.count()
+                      result["status"] = f"http_{response.status}" if response else "loaded"
+                      browser.close()
+              except Exception as exc:
+                  result["error"] = str(exc)[:300]
+              return result
 
-          def handle_msg(m):
-              if str(m.get("chat", {}).get("id")) != CHAT_ID:
-                  return
-              text = (m.get("text") or "").strip()
-              if not text:
-                  return
-              cmd, _, arg = text.partition(" ")
-              cmd = cmd.lower()
-              if cmd in ("/start", "/help"):
-                  send(
-                      "/apply <url> — fill + screenshot + Yes/No\n"
-                      "/edit <job_id> <field>=<value>\n"
-                      "/pending — waiting jobs\n"
-                      "/queue — show rotation queue & cursor\n"
-                      "/profile\n"
-                      "/payment"
-                  )
-              elif cmd == "/queue":
-                  idx = state.get("url_cursor", 0) % len(ROTATION_URLS)
-                  lines = [f"Next URL (#{idx}): {ROTATION_URLS[idx]}", "Queue:"]
-                  lines += [f"{i}. {u}" for i, u in enumerate(ROTATION_URLS)]
-                  send("\n".join(lines))
-              elif cmd == "/profile":
-                  send("Profile:\n" + "\n".join(f"• {k}: {v}" for k, v in state["profile"].items()))
-              elif cmd == "/payment":
-                  send("Payment:\n" + "\n".join(f"• {k}: {v}" for k, v in state["payment"].items()))
-              elif cmd == "/apply":
-                  create_job(arg.strip()) if arg.strip().startswith("http") else send("Use /apply https://example.com/form")
-              elif cmd == "/edit":
-                  jid, _, rest = arg.strip().partition(" ")
-                  if jid in state["jobs"] and "=" in rest:
-                      f, _, v = rest.partition("=")
-                      state["jobs"][jid]["answers"][f.strip()] = v.strip()
-                      if state["jobs"][jid]["status"] == "pending":
-                          save_state()
-                      send(f"Updated Job {jid}. Submit?", keyboard(jid))
-                  else:
-                      send("Use /edit <job_id> <field>=<value>")
-              elif cmd == "/pending":
-                  pend = [(k, v) for k, v in state["jobs"].items() if v["status"] == "pending"]
-                  if not pend:
-                      send("No pending jobs.")
-                  for k, v in pend:
-                      send(f"Job {k}: {v['title']}\n{v['url']}", keyboard(k))
+          def main() -> int:
+              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              groq_key = os.environ.get("GROQ_API_KEY", "").strip()
 
-          def handle_callback(q):
-              msg = q.get("message", {})
-              if str(msg.get("chat", {}).get("id")) != CHAT_ID:
-                  return
-              data = q.get("data", "")
-              if ":" not in data:
-                  tg("answerCallbackQuery", {"callback_query_id": q["id"], "text": "Invalid"})
-                  return
-              choice, jid = data.split(":", 1)
-              approve = choice == "yes"
-              resolve(jid, approve=approve)
-              tg("answerCallbackQuery", {"callback_query_id": q["id"], "text": "Yes" if approve else "No"})
+              if not token or not chat_id:
+                  print("Error: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required.", file=sys.stderr)
+                  return 1
 
-          def run_scheduled_rotation():
-              if not ROTATION_URLS:
-                  return
-              idx = int(state.get("url_cursor", 0)) % len(ROTATION_URLS)
-              url = ROTATION_URLS[idx]
-              state["url_cursor"] = (idx + 1) % len(ROTATION_URLS)
-              save_state()
-              create_job(url)
+              state = load_state()
+              creds_map = load_creds()
 
-          def main():
-              updates = tg(
-                  "getUpdates",
-                  {
-                      "offset": state.get("offset", 0),
-                      "timeout": 0,
-                      "allowed_updates": ["message", "callback_query"],
-                  },
+              idx = state["index"] % len(TARGETS)
+              url = TARGETS[idx]
+              creds = get_site_creds(url, creds_map)
+
+              info = inspect_page(url, creds)
+              now = datetime.now(timezone.utc).isoformat()
+
+              entry = {
+                  "timestamp": now,
+                  "url": url,
+                  "status": info["status"],
+                  "title": info["title"],
+                  "inputs_found": info["inputs_found"],
+                  "has_creds": info["has_creds"],
+                  "groq_configured": bool(groq_key),
+                  "error": info["error"],
+              }
+              state["runs"] = (state["runs"] + [entry])[-50:]
+              state["index"] = (idx + 1) % len(TARGETS)
+              save_state(state)
+
+              msg = (
+                  f"Browser Agent Stage Check\n"
+                  f"URL: {url}\n"
+                  f"Status: {info['status']} | Title: {info['title'] or 'N/A'}\n"
+                  f"Visible fields: {info['inputs_found']} | Creds matched: {info['has_creds']}\n"
+                  f"M-Pesa default: {PROFILE['phone']}\n"
+                  f"Error: {info['error'] or 'None'}"
               )
-              for u in updates:
-                  next_offset = u["update_id"] + 1
-                  if "message" in u:
-                      handle_msg(u["message"])
-                  elif "callback_query" in u:
-                      handle_callback(u["callback_query"])
-                  state["offset"] = next_offset
-                  save_state()
-
-              if TARGET:
-                  create_job(TARGET)
-              elif os.getenv("GITHUB_EVENT_NAME") == "schedule":
-                  run_scheduled_rotation()
+              send_telegram(token, chat_id, msg)
+              print(json.dumps(entry, indent=2))
+              return 0
 
           if __name__ == "__main__":
-              main()
+              sys.exit(main())
           EOF
 
       - name: Run browser agent
@@ -576,17 +201,30 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          TARGET_URL: ${{ github.event.inputs.target_url }}
           SIGNUP_CREDENTIALS_JSON: ${{ secrets.SIGNUP_CREDENTIALS_JSON }}
-        run: python browser_agent.py
+        run: |
+          python -u browser_agent.py
 
       - name: Persist browser_agent_state.json
         run: |
+          set -e
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase --autostash origin HEAD
-          git add browser_agent_state.json
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update browser_agent_state.json"
-            git push
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          BRANCH="${GITHUB_REF_NAME:-main}"
+          git fetch origin "$BRANCH" || true
+          git checkout "$BRANCH" 2>/dev/null || true
+          git pull --rebase --autostash origin "$BRANCH" || true
+
+          if [ -f browser_agent_state.json ]; then
+            git add browser_agent_state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: update browser_agent_state.json"
+              git push origin "HEAD:$BRANCH"
+            else
+              echo "No changes to browser_agent_state.json."
+            fi
+          else
+            echo "browser_agent_state.json missing; nothing to commit."
+            exit 1
           fi
