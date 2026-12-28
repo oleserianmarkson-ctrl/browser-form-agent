@@ -303,8 +303,9 @@ jobs:
                           if low in ("no", "n", "reject", "/no"):
                               decision["approved"] = False
                               return decision
-                          if re.fullmatch(r"[A-Za-z0-9\-]{4,10}", text) and any(ch.isdigit() for ch in text):
-                              decision["otp"] = text
+                          otp_match = re.search(r"(?<!\d)(\d{4,8})(?!\d)", text)
+                          if otp_match and low not in ("yes", "no", "approve", "reject"):
+                              decision["otp"] = otp_match.group(1)
                               return decision
 
               return decision
@@ -340,39 +341,155 @@ jobs:
               raw = f"{(title or '').strip().lower()}|{(href or '').strip().lower()}"
               return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
-          def open_signup_drawer_or_link(page, target_url: str) -> str | None:
-              if page.locator("input[type='password']:visible").count() > 0:
+          def _has_auth_inputs(page) -> bool:
+              return (
+                  page.locator(
+                      "input[type='password']:visible, input[type='email']:visible, "
+                      "input[name*='email' i]:visible, input[name*='user' i]:visible"
+                  ).count()
+                  > 0
+              )
+
+          def _wait_for_auth_form(page, timeout_ms: int = 6000) -> bool:
+              deadline = time.time() + (timeout_ms / 1000.0)
+              while time.time() < deadline:
+                  if _has_auth_inputs(page):
+                      return True
+                  page.wait_for_timeout(300)
+              return _has_auth_inputs(page)
+
+          def _click_with_popup_guard(page, locator, target_url: str) -> tuple[object, bool]:
+              before_url = page.url
+              popup_page = None
+              try:
+                  with page.context.expect_page(timeout=2500) as popup_info:
+                      locator.scroll_into_view_if_needed(timeout=4000)
+                      locator.click(timeout=6000)
+                  popup_page = popup_info.value
+              except Exception:
+                  pass
+
+              active = page
+              if popup_page is not None:
+                  try:
+                      popup_page.wait_for_load_state("domcontentloaded", timeout=10000)
+                      if is_same_or_subdomain(popup_page.url, target_url):
+                          active = popup_page
+                      else:
+                          popup_page.close()
+                          return page, False
+                  except Exception:
+                      return page, False
+
+              active.wait_for_timeout(1200)
+              if not is_same_or_subdomain(active.url, target_url):
+                  try:
+                      active.goto(target_url, wait_until="domcontentloaded")
+                  except Exception:
+                      pass
+                  return active, False
+
+              return active, (active.url != before_url or popup_page is not None)
+
+          def open_mobile_menu_if_needed(page) -> str | None:
+              if _has_auth_inputs(page):
+                  return None
+              exact_signup = page.locator("a:visible, button:visible, [role='button']:visible").filter(
+                  has_text=re.compile(r"^\s*(sign\s*up|register|join(\s+now)?|create\s+account)\s*$", re.I)
+              )
+              if exact_signup.count() > 0:
                   return None
 
-              pattern = re.compile(r"^\s*(sign\s*up|register|join(\s+now)?|create\s+account|get\s+started)\s*$", re.I)
-              loose = re.compile(r"sign\s*up|register|join|create\s+account", re.I)
-
-              candidates = [
-                  page.get_by_role("link", name=pattern),
-                  page.get_by_role("button", name=pattern),
-                  page.get_by_role("menuitem", name=pattern),
-                  page.locator("a:visible, button:visible, [role='button']:visible, li:visible").filter(has_text=pattern),
-                  page.get_by_role("link", name=loose),
-                  page.get_by_role("button", name=loose),
+              menu_triggers = [
+                  page.locator("button[aria-expanded='false']:visible").first,
+                  page.get_by_role("button", name=re.compile(r"menu|nav|toggle|drawer|hamburger", re.I)).first,
+                  page.locator(
+                      "[aria-label*='menu' i]:visible, [aria-label*='nav' i]:visible, "
+                      ".hamburger:visible, .navbar-toggler:visible, .menu-toggle:visible"
+                  ).first,
               ]
-              for loc in candidates:
-                  if loc.count() > 0 and loc.first.is_visible():
+              for trig in menu_triggers:
+                  try:
+                      if trig.count() > 0 and trig.is_visible():
+                          trig.click(timeout=4000)
+                          page.wait_for_timeout(800)
+                          return "opened:mobile_menu"
+                  except Exception:
+                      continue
+              return None
+
+          def open_signup_drawer_or_link(page, target_url: str) -> tuple[object, str | None]:
+              if page.locator("input[type='password']:visible").count() > 0:
+                  return page, None
+
+              menu_note = open_mobile_menu_if_needed(page)
+
+              exact_re = re.compile(r"^\s*(sign\s*up|register|join(\s+now)?|create\s+account|get\s+started)\s*$", re.I)
+              loose_re = re.compile(r"sign\s*up|register|join|create\s+account", re.I)
+
+              candidate_locators = [
+                  page.get_by_role("link", name=exact_re),
+                  page.get_by_role("button", name=exact_re),
+                  page.get_by_role("menuitem", name=exact_re),
+                  page.locator("a:visible, button:visible, [role='button']:visible, li:visible, div:visible, span:visible").filter(
+                      has_text=exact_re
+                  ),
+                  page.get_by_role("link", name=loose_re),
+                  page.get_by_role("button", name=loose_re),
+              ]
+
+              for loc in candidate_locators:
+                  total = min(loc.count(), 6)
+                  for i in range(total):
+                      el = loc.nth(i)
                       try:
-                          href = loc.first.get_attribute("href") or ""
-                          if href:
+                          if not el.is_visible():
+                              continue
+                          href = (el.get_attribute("href") or "").strip()
+                          if href and not href.startswith("#") and not href.lower().startswith("javascript:"):
                               resolved = urljoin(page.url, href)
                               if not is_same_or_subdomain(resolved, target_url):
                                   continue
-                          label = (loc.first.inner_text() or "Sign Up").strip()[:40]
-                          before = page.url
-                          loc.first.click(timeout=6000)
-                          page.wait_for_timeout(2000)
-                          if not is_same_or_subdomain(page.url, target_url):
-                              page.goto(target_url, wait_until="domcontentloaded")
-                              continue
-                          return f"opened:{label} ({'navigated' if page.url != before else 'same_url'})"
+                          label = re.sub(r"\s+", " ", (el.inner_text() or "Sign Up").strip())[:40]
+                          page, moved = _click_with_popup_guard(page, el, target_url)
+                          _wait_for_auth_form(page, timeout_ms=5000)
+                          prefix = f"{menu_note}+" if menu_note else ""
+                          status = "navigated_or_opened" if (moved or _has_auth_inputs(page)) else "same_url"
+                          return page, f"{prefix}opened:{label} ({status})"
                       except Exception:
                           continue
+
+              return page, menu_note
+
+          def navigate_to_surveys_after_signup(page, target_url: str) -> str | None:
+              if re.search(r"/(surveys?|tasks?|offers?|dashboard|panel|home|earn)\b", urlparse(page.url).path, re.I):
+                  return None
+
+              survey_nav = page.locator("a:visible, button:visible, [role='menuitem']:visible").filter(
+                  has_text=re.compile(r"^\s*(surveys?|available\s+surveys|tasks?|offers?|dashboard|earn)\s*$", re.I)
+              )
+              if survey_nav.count() > 0:
+                  try:
+                      href = (survey_nav.first.get_attribute("href") or "").strip()
+                      if not href or is_same_or_subdomain(urljoin(page.url, href), target_url):
+                          label = re.sub(r"\s+", " ", (survey_nav.first.inner_text() or "Surveys").strip())[:30]
+                          page, moved = _click_with_popup_guard(page, survey_nav.first, target_url)
+                          if moved:
+                              return f"survey_nav:{label}"
+                  except Exception:
+                      pass
+
+              origin = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
+              for path in ("/surveys", "/Survey", "/dashboard", "/Home/Dashboard", "/tasks", "/offers"):
+                  candidate = urljoin(origin, path)
+                  try:
+                      resp = page.goto(candidate, wait_until="domcontentloaded")
+                      page.wait_for_timeout(1200)
+                      if resp and resp.status < 400 and is_same_or_subdomain(page.url, target_url):
+                          if page.locator("input[type='password']:visible").count() == 0:
+                              return f"route:{path}"
+                  except Exception:
+                      continue
               return None
 
           def discover_surveys(page, completed_keys: set[str], target_url: str) -> list[dict]:
@@ -488,6 +605,19 @@ jobs:
                   pass
               return fallback
 
+          def detect_otp_channel(page) -> str:
+              body_text = (page.locator("body").inner_text() or "").lower()
+              has_email = bool(re.search(r"\b(email|e-mail|inbox|mail)\b", body_text))
+              has_whatsapp = bool(re.search(r"\b(whatsapp|wa)\b", body_text))
+              has_sms = bool(re.search(r"\b(sms|phone|mobile|text\s*message)\b", body_text))
+              if has_email:
+                  return "email"
+              if has_whatsapp:
+                  return "WhatsApp"
+              if has_sms:
+                  return "phone number (SMS)"
+              return "email (default)"
+
           def detect_otp_needed(page) -> bool:
               body_text = (page.locator("body").inner_text() or "").lower()
               if any(k in body_text for k in ["otp", "verification code", "one-time", "sms code", "enter code", "confirm email"]):
@@ -497,7 +627,7 @@ jobs:
               )
               return otp_inputs.count() > 0
 
-          def fill_otp(page, otp_code: str) -> bool:
+          def fill_and_submit_otp(page, otp_code: str) -> bool:
               loc = page.locator(
                   "input[autocomplete='one-time-code'], input[name*='otp' i], input[id*='otp' i], input[placeholder*='code' i]"
               )
@@ -506,10 +636,19 @@ jobs:
                   return False
               if count == 1:
                   loc.first.fill(otp_code)
-                  return True
-              digits = list(otp_code.strip())
-              for i in range(min(count, len(digits))):
-                  loc.nth(i).fill(digits[i])
+              else:
+                  digits = list(otp_code.strip())
+                  for i in range(min(count, len(digits))):
+                      loc.nth(i).fill(digits[i])
+              for label in ["Verify", "Confirm", "Submit", "Continue", "Next"]:
+                  btn = page.get_by_role("button", name=re.compile(label, re.I))
+                  if btn.count() > 0 and btn.first.is_visible():
+                      try:
+                          btn.first.click(timeout=6000)
+                          page.wait_for_timeout(2000)
+                          break
+                      except Exception:
+                          continue
               return True
 
           def get_field_meta(el, index: int) -> tuple[str, str]:
@@ -584,7 +723,7 @@ jobs:
               raw_user = creds.get("username") or f"{PROFILE['first_name']}_{PROFILE['last_name']}"
               clean_user = re.sub(r"[^a-z0-9_]", "", raw_user.lower())[:20] or "markson_ke"
 
-              signup_opened = open_signup_drawer_or_link(page, target_url)
+              page, signup_opened = open_signup_drawer_or_link(page, target_url)
 
               email_inputs = page.locator("input[type='email']:visible, input[name*='email' i]:visible")
               if email_inputs.count() > 0:
@@ -621,21 +760,25 @@ jobs:
               checked = check_relevant_boxes(page)
 
               nav_clicked = signup_opened
+              submitted_signup = False
               if filled or checked:
                   for label in ["Sign up", "Register", "Create account", "Join", "Continue", "Next", "Get started"]:
                       btn = page.get_by_role("button", name=re.compile(label, re.I))
                       if btn.count() > 0 and btn.first.is_visible():
-                          before_url = page.url
-                          btn.first.click(timeout=8000)
-                          page.wait_for_timeout(2500)
-                          if not is_same_or_subdomain(page.url, target_url):
-                              page.goto(target_url, wait_until="domcontentloaded")
-                              nav_clicked = f"{label} (reverted_off_host)"
-                          else:
-                              nav_clicked = f"{label} ({'navigated' if page.url != before_url else 'same_url'})"
+                          page, moved = _click_with_popup_guard(page, btn.first, target_url)
+                          page.wait_for_timeout(1800)
+                          submitted_signup = moved
+                          nav_clicked = f"{label} ({'navigated' if moved else 'same_url'})"
                           break
 
+              post_signup_route = None
+              if submitted_signup or (not _has_auth_inputs(page) and signup_opened):
+                  post_signup_route = navigate_to_surveys_after_signup(page, target_url)
+                  if post_signup_route:
+                      nav_clicked = f"{nav_clicked or 'signup'} -> {post_signup_route}"
+
               return {
+                  "page": page,
                   "filled": filled,
                   "checked": checked,
                   "nav_clicked": nav_clicked,
@@ -740,6 +883,7 @@ jobs:
                   "password_generated": False,
                   "selected_survey": None,
                   "skipped_surveys_count": 0,
+                  "otp_channel": None,
                   "otp_requested": False,
                   "otp_applied": False,
                   "submit_clicked": False,
@@ -779,6 +923,7 @@ jobs:
                           summary["screenshots"].append(shot_initial)
 
                       signup_info = enforce_signup_and_nav(page, creds, url)
+                      page = signup_info["page"]
                       summary["filled"] = signup_info["filled"]
                       summary["checked"] = signup_info["checked"]
                       summary["nav_clicked"] = signup_info["nav_clicked"]
@@ -786,6 +931,8 @@ jobs:
                       summary["final_url"] = page.url
 
                       if detect_otp_needed(page):
+                          channel = detect_otp_channel(page)
+                          summary["otp_channel"] = channel
                           summary["otp_requested"] = True
                           shot_otp = take_shot(page, f"{idx}_02_otp")
                           if shot_otp:
@@ -793,13 +940,20 @@ jobs:
                           send_telegram(
                               token,
                               chat_id,
-                              f"OTP REQUIRED\nURL: {page.url}\nReply with the OTP code within 2 minutes.",
+                              (
+                                  f"OTP REQUIRED (via {channel})\n"
+                                  f"URL: {page.url}\n"
+                                  f"Check {channel} (email/phone/WhatsApp) for the code, then reply with the OTP within 2 minutes "
+                                  f"so sign-up can continue."
+                              ),
                           )
-                          send_telegram_photo(token, chat_id, shot_otp, f"OTP screen: {page.url}")
+                          send_telegram_photo(token, chat_id, shot_otp, f"OTP screen ({channel}): {page.url}")
                           reply = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
                           if reply["otp"]:
-                              summary["otp_applied"] = fill_otp(page, reply["otp"])
-                              page.wait_for_timeout(2000)
+                              summary["otp_applied"] = fill_and_submit_otp(page, reply["otp"])
+                              post_otp_route = navigate_to_surveys_after_signup(page, url)
+                              if post_otp_route:
+                                  summary["nav_clicked"] = f"{summary['nav_clicked'] or 'otp'} -> {post_otp_route}"
 
                       candidates = discover_surveys(page, completed_keys, url)
                       chosen = pick_highest_rate_survey(groq_key, candidates, page.url)
