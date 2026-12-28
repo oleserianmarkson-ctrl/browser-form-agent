@@ -40,7 +40,9 @@ jobs:
           cat <<'EOF' > browser_agent.py
           import json
           import os
+          import re
           import sys
+          import time
           from datetime import datetime, timezone
           from urllib.parse import urlparse
           import requests
@@ -55,6 +57,8 @@ jobs:
 
           PROFILE = {
               "name": "Markson Oleserian",
+              "first_name": "Markson",
+              "last_name": "Oleserian",
               "email": "oleserianmarkson@gmail.com",
               "phone": "+254140270919",
               "location": "Kapsogom, Bungoma County, Kenya",
@@ -69,10 +73,12 @@ jobs:
                           if isinstance(data, dict):
                               data.setdefault("index", 0)
                               data.setdefault("runs", [])
+                              data.setdefault("pending", {})
+                              data.setdefault("last_update_id", 0)
                               return data
                   except Exception as exc:
                       print(f"Warning: failed to parse {STATE_FILE}: {exc}", file=sys.stderr)
-              return {"index": 0, "runs": []}
+              return {"index": 0, "runs": [], "pending": {}, "last_update_id": 0}
 
           def save_state(state: dict) -> None:
               with open(STATE_FILE, "w", encoding="utf-8") as f:
@@ -102,48 +108,306 @@ jobs:
                       return entry
               return {}
 
-          def send_telegram(token: str, chat_id: str, text: str) -> None:
+          def send_telegram(token: str, chat_id: str, text: str, buttons: list | None = None) -> int | None:
               if not token or not chat_id:
                   print("Warning: missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", file=sys.stderr)
-                  return
+                  return None
+              payload = {
+                  "chat_id": chat_id,
+                  "text": text,
+                  "disable_web_page_preview": True,
+              }
+              if buttons:
+                  payload["reply_markup"] = {"inline_keyboard": buttons}
               resp = requests.post(
                   f"https://api.telegram.org/bot{token}/sendMessage",
-                  json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+                  json=payload,
                   timeout=20,
               )
               if not resp.ok:
                   print(f"Telegram send failed ({resp.status_code}): {resp.text}", file=sys.stderr)
+                  return None
+              data = resp.json()
+              return (data.get("result") or {}).get("message_id")
 
-          def inspect_page(url: str, creds: dict) -> dict:
-              result = {
-                  "url": url,
-                  "title": "",
-                  "status": "error",
-                  "inputs_found": 0,
-                  "has_creds": bool(creds.get("email") or creds.get("password")),
-                  "error": None,
-              }
-              try:
-                  with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True)
-                      context = browser.new_context(
-                          user_agent=(
-                              "Mozilla/5.0 (Linux; Android 14; Mobile) "
-                              "AppleWebKit/537.36 (KHTML, like Gecko) "
-                              "Chrome/124.0.0.0 Mobile Safari/537.36"
-                          )
+          def answer_callback(token: str, callback_id: str, text: str) -> None:
+              requests.post(
+                  f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+                  json={"callback_query_id": callback_id, "text": text},
+                  timeout=15,
+              )
+
+          def poll_telegram_replies(token: str, chat_id: str, state: dict, wait_seconds: int = 120) -> dict:
+              deadline = time.time() + wait_seconds
+              offset = int(state.get("last_update_id", 0)) + 1
+              decision = {"approved": None, "otp": None}
+
+              while time.time() < deadline:
+                  remaining = max(1, min(25, int(deadline - time.time())))
+                  try:
+                      resp = requests.get(
+                          f"https://api.telegram.org/bot{token}/getUpdates",
+                          params={"offset": offset, "timeout": remaining},
+                          timeout=remaining + 10,
                       )
-                      page = context.new_page()
-                      page.set_default_timeout(20000)
-                      response = page.goto(url, wait_until="domcontentloaded")
-                      result["title"] = (page.title() or "").strip()[:120]
-                      inputs = page.locator("input:visible, select:visible, textarea:visible")
-                      result["inputs_found"] = inputs.count()
-                      result["status"] = f"http_{response.status}" if response else "loaded"
-                      browser.close()
+                      if not resp.ok:
+                          time.sleep(3)
+                          continue
+                      updates = (resp.json() or {}).get("result") or []
+                  except Exception as exc:
+                      print(f"Telegram poll warning: {exc}", file=sys.stderr)
+                      time.sleep(3)
+                      continue
+
+                  for upd in updates:
+                      uid = upd.get("update_id", 0)
+                      if uid >= offset:
+                          offset = uid + 1
+                          state["last_update_id"] = uid
+
+                      cb = upd.get("callback_query")
+                      if cb:
+                          cb_chat = str(((cb.get("message") or {}).get("chat") or {}).get("id", ""))
+                          if cb_chat == str(chat_id):
+                              data = (cb.get("data") or "").strip().lower()
+                              answer_callback(token, cb.get("id", ""), f"Recorded: {data}")
+                              if data == "approve_yes":
+                                  decision["approved"] = True
+                                  return decision
+                              if data == "approve_no":
+                                  decision["approved"] = False
+                                  return decision
+
+                      msg = upd.get("message") or {}
+                      msg_chat = str((msg.get("chat") or {}).get("id", ""))
+                      if msg_chat == str(chat_id):
+                          text = (msg.get("text") or "").strip()
+                          low = text.lower()
+                          if low in ("yes", "y", "approve", "/yes"):
+                              decision["approved"] = True
+                              return decision
+                          if low in ("no", "n", "reject", "/no"):
+                              decision["approved"] = False
+                              return decision
+                          otp_match = re.fullmatch(r"[A-Za-z0-9\-]{4,10}", text)
+                          if otp_match and any(ch.isdigit() for ch in text):
+                              decision["otp"] = text
+                              return decision
+
+              return decision
+
+          def generate_groq_answers(groq_key: str, questions: list[str], url: str) -> list[str]:
+              if not groq_key or not questions:
+                  return [PROFILE["name"] for _ in questions]
+              prompt = (
+                  f"URL: {url}\n"
+                  f"User profile: {json.dumps(PROFILE)}\n"
+                  f"Provide concise, truthful survey/form answers for these questions as a JSON array of strings:\n"
+                  f"{json.dumps(questions)}"
+              )
+              try:
+                  resp = requests.post(
+                      "https://api.groq.com/openai/v1/chat/completions",
+                      headers={
+                          "Authorization": f"Bearer {groq_key}",
+                          "Content-Type": "application/json",
+                      },
+                      json={
+                          "model": "llama-3.3-70b-versatile",
+                          "temperature": 0.2,
+                          "messages": [
+                              {"role": "system", "content": "Return only a JSON array of strings."},
+                              {"role": "user", "content": prompt},
+                          ],
+                      },
+                      timeout=30,
+                  )
+                  if resp.ok:
+                      content = resp.json()["choices"][0]["message"]["content"].strip()
+                      content = re.sub(r"^```(?:json)?|```$", "", content, flags=re.MULTILINE).strip()
+                      parsed = json.loads(content)
+                      if isinstance(parsed, list):
+                          return [str(x) for x in parsed[: len(questions)]]
               except Exception as exc:
-                  result["error"] = str(exc)[:300]
-              return result
+                  print(f"Groq answer fallback: {exc}", file=sys.stderr)
+              return [PROFILE["name"] for _ in questions]
+
+          def detect_otp_needed(page) -> bool:
+              body_text = (page.locator("body").inner_text() or "").lower()
+              keywords = ["otp", "verification code", "one-time", "sms code", "enter code", "confirm email"]
+              if any(k in body_text for k in keywords):
+                  return True
+              otp_inputs = page.locator(
+                  "input[autocomplete='one-time-code'], input[name*='otp' i], input[id*='otp' i], input[placeholder*='code' i]"
+              )
+              return otp_inputs.count() > 0
+
+          def fill_otp(page, otp_code: str) -> bool:
+              loc = page.locator(
+                  "input[autocomplete='one-time-code'], input[name*='otp' i], input[id*='otp' i], input[placeholder*='code' i]"
+              )
+              count = loc.count()
+              if count == 0:
+                  return False
+              if count == 1:
+                  loc.first.fill(otp_code)
+                  return True
+              digits = list(otp_code.strip())
+              for i in range(min(count, len(digits))):
+                  loc.nth(i).fill(digits[i])
+              return True
+
+          def check_relevant_boxes(page) -> list[str]:
+              checked_labels = []
+              boxes = page.locator("input[type='checkbox']:visible")
+              box_count = min(boxes.count(), 12)
+              for i in range(box_count):
+                  box = boxes.nth(i)
+                  label = (
+                      box.get_attribute("aria-label")
+                      or box.get_attribute("name")
+                      or box.get_attribute("id")
+                      or f"checkbox_{i + 1}"
+                  ).strip()
+                  try:
+                      parent_text = (box.locator("xpath=ancestor::label[1]").inner_text() or "").strip()
+                      if parent_text:
+                          label = parent_text[:100]
+                  except Exception:
+                      pass
+                  low = label.lower()
+                  if any(bad in low for bad in ["unsubscribe", "opt out", "opt-out", "do not"]):
+                      continue
+                  try:
+                      if not box.is_checked():
+                          box.check()
+                          checked_labels.append(label)
+                  except Exception:
+                      pass
+
+              # Select a visible radio option per group if none is selected
+              radios = page.locator("input[type='radio']:visible")
+              seen_groups = set()
+              radio_count = min(radios.count(), 20)
+              for i in range(radio_count):
+                  r = radios.nth(i)
+                  grp = (r.get_attribute("name") or f"radio_group_{i}").strip()
+                  if grp in seen_groups:
+                      continue
+                  seen_groups.add(grp)
+                  try:
+                      group_radios = page.locator(f"input[type='radio'][name='{grp}']:visible")
+                      already = False
+                      for j in range(group_radios.count()):
+                          if group_radios.nth(j).is_checked():
+                              already = True
+                              break
+                      if not already and group_radios.count() > 0:
+                          group_radios.first.check()
+                          checked_labels.append(f"radio:{grp}")
+                  except Exception:
+                      pass
+
+              return checked_labels
+
+          def fill_signup_and_nav(page, creds: dict) -> dict:
+              filled = []
+              email = creds.get("email") or PROFILE["email"]
+              password = creds.get("password") or ""
+
+              email_inputs = page.locator("input[type='email']:visible, input[name*='email' i]:visible")
+              if email_inputs.count() > 0:
+                  email_inputs.first.fill(email)
+                  filled.append("email")
+
+              pass_inputs = page.locator("input[type='password']:visible")
+              if password and pass_inputs.count() > 0:
+                  for i in range(min(2, pass_inputs.count())):
+                      pass_inputs.nth(i).fill(password)
+                  filled.append("password")
+
+              phone_inputs = page.locator("input[type='tel']:visible, input[name*='phone' i]:visible, input[name*='mobile' i]:visible")
+              if phone_inputs.count() > 0:
+                  phone_inputs.first.fill(PROFILE["phone"])
+                  filled.append("phone")
+
+              name_inputs = page.locator("input[name*='name' i]:visible")
+              if name_inputs.count() > 0:
+                  name_inputs.first.fill(PROFILE["name"])
+                  filled.append("name")
+
+              checked = check_relevant_boxes(page)
+              if checked:
+                  filled.extend(checked[:4])
+
+              nav_clicked = None
+              for label in ["Continue", "Next", "Sign up", "Register", "Create account", "Get started"]:
+                  btn = page.get_by_role("button", name=re.compile(label, re.I))
+                  if btn.count() > 0 and btn.first.is_visible():
+                      btn.first.click()
+                      nav_clicked = label
+                      page.wait_for_timeout(2000)
+                      break
+
+              return {"filled": filled, "checked": checked, "nav_clicked": nav_clicked}
+
+          def collect_questions_and_draft(page, groq_key: str, url: str) -> list[dict]:
+              drafts = []
+              inputs = page.locator("input:visible:not([type='password']):not([type='hidden']), textarea:visible, select:visible")
+              count = min(inputs.count(), 8)
+              questions = []
+              handles = []
+              for i in range(count):
+                  el = inputs.nth(i)
+                  label = (
+                      el.get_attribute("aria-label")
+                      or el.get_attribute("placeholder")
+                      or el.get_attribute("name")
+                      or f"Field {i + 1}"
+                  ).strip()
+                  questions.append(label)
+                  handles.append(el)
+
+              answers = generate_groq_answers(groq_key, questions, url)
+              for i, el in enumerate(handles):
+                  ans = answers[i] if i < len(answers) else PROFILE["name"]
+                  tag = el.evaluate("e => e.tagName.toLowerCase()")
+                  itype = (el.get_attribute("type") or "").lower()
+                  if tag == "select":
+                      try:
+                          opts = el.locator("option")
+                          if opts.count() > 1:
+                              val = opts.nth(1).get_attribute("value")
+                              if val is not None:
+                                  el.select_option(val)
+                                  drafts.append({"question": questions[i], "answer": f"(selected: {val})"})
+                                  continue
+                      except Exception:
+                          pass
+                      drafts.append({"question": questions[i], "answer": "(select manually)"})
+                  elif itype in ("checkbox", "radio"):
+                      try:
+                          low = questions[i].lower()
+                          if itype == "checkbox" and not any(bad in low for bad in ["unsubscribe", "opt out", "opt-out", "do not"]):
+                              if not el.is_checked():
+                                  el.check()
+                                  drafts.append({"question": questions[i], "answer": "(checked)"})
+                                  continue
+                          elif itype == "radio" and not el.is_checked():
+                              el.check()
+                              drafts.append({"question": questions[i], "answer": "(selected)"})
+                              continue
+                      except Exception:
+                          pass
+                      drafts.append({"question": questions[i], "answer": "(checked/existing)"})
+                  else:
+                      try:
+                          if not (el.input_value() or "").strip():
+                              el.fill(ans)
+                      except Exception:
+                          pass
+                      drafts.append({"question": questions[i], "answer": ans})
+              return drafts
 
           def main() -> int:
               token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -161,33 +425,105 @@ jobs:
               url = TARGETS[idx]
               creds = get_site_creds(url, creds_map)
 
-              info = inspect_page(url, creds)
               now = datetime.now(timezone.utc).isoformat()
-
-              entry = {
+              summary = {
                   "timestamp": now,
                   "url": url,
-                  "status": info["status"],
-                  "title": info["title"],
-                  "inputs_found": info["inputs_found"],
-                  "has_creds": info["has_creds"],
-                  "groq_configured": bool(groq_key),
-                  "error": info["error"],
+                  "status": "error",
+                  "title": "",
+                  "filled": [],
+                  "checked": [],
+                  "nav_clicked": None,
+                  "otp_requested": False,
+                  "otp_applied": False,
+                  "submitted": False,
+                  "auto_submitted": False,
+                  "error": None,
               }
-              state["runs"] = (state["runs"] + [entry])[-50:]
+
+              try:
+                  with sync_playwright() as p:
+                      browser = p.chromium.launch(headless=True)
+                      context = browser.new_context(
+                          user_agent=(
+                              "Mozilla/5.0 (Linux; Android 14; Mobile) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/124.0.0.0 Mobile Safari/537.36"
+                          )
+                      )
+                      page = context.new_page()
+                      page.set_default_timeout(20000)
+
+                      response = page.goto(url, wait_until="domcontentloaded")
+                      summary["status"] = f"http_{response.status}" if response else "loaded"
+                      summary["title"] = (page.title() or "").strip()[:120]
+
+                      nav_info = fill_signup_and_nav(page, creds)
+                      summary["filled"] = nav_info["filled"]
+                      summary["checked"] = nav_info["checked"]
+                      summary["nav_clicked"] = nav_info["nav_clicked"]
+
+                      if detect_otp_needed(page):
+                          summary["otp_requested"] = True
+                          send_telegram(
+                              token,
+                              chat_id,
+                              f"OTP REQUIRED\nURL: {url}\nCheck SMS, WhatsApp, or email, then reply with the OTP code within 2 minutes.",
+                          )
+                          reply = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
+                          if reply["otp"]:
+                              summary["otp_applied"] = fill_otp(page, reply["otp"])
+                              page.wait_for_timeout(2000)
+
+                      drafts = collect_questions_and_draft(page, groq_key, url)
+                      preview_lines = "\n".join(f"- {d['question']}: {d['answer']}" for d in drafts[:6]) or "- No extra questions detected"
+
+                      approval_text = (
+                          f"FINAL SUBMISSION APPROVAL REQUIRED\n"
+                          f"URL: {url}\n"
+                          f"Status: {summary['status']} | Nav: {summary['nav_clicked'] or 'None'}\n"
+                          f"OTP applied: {summary['otp_applied']} | Checked: {len(summary['checked'])}\n"
+                          f"Drafted answers:\n{preview_lines}\n\n"
+                          f"Tap YES or NO within 2 minutes. No reply = AUTO-SUBMIT."
+                      )
+                      buttons = [
+                          [
+                              {"text": "YES - Submit", "callback_data": "approve_yes"},
+                              {"text": "NO - Hold", "callback_data": "approve_no"},
+                          ]
+                      ]
+                      send_telegram(token, chat_id, approval_text, buttons=buttons)
+                      decision = poll_telegram_replies(token, chat_id, state, wait_seconds=120)
+
+                      if decision["approved"] is False:
+                          state["pending"] = {
+                              "url": url,
+                              "timestamp": now,
+                              "drafts": drafts,
+                              "reason": "rejected",
+                          }
+                          send_telegram(token, chat_id, f"Held (not submitted): {url}. Draft saved in browser_agent_state.json.")
+                      else:
+                          auto_submit = decision["approved"] is None
+                          submit_btn = page.get_by_role("button", name=re.compile(r"submit|finish|complete|confirm|sign up", re.I))
+                          if submit_btn.count() > 0 and submit_btn.first.is_visible():
+                              submit_btn.first.click()
+                              page.wait_for_timeout(2500)
+                              summary["submitted"] = True
+                          summary["auto_submitted"] = auto_submit
+                          state["pending"] = {}
+                          mode_label = "Auto-submitted (2-min timeout)" if auto_submit else "Submitted (approved)"
+                          send_telegram(token, chat_id, f"{mode_label}: {url}")
+
+                      browser.close()
+              except Exception as exc:
+                  summary["error"] = str(exc)[:300]
+                  send_telegram(token, chat_id, f"Browser Agent Error\nURL: {url}\nError: {summary['error']}")
+
+              state["runs"] = (state["runs"] + [summary])[-50:]
               state["index"] = (idx + 1) % len(TARGETS)
               save_state(state)
-
-              msg = (
-                  f"Browser Agent Stage Check\n"
-                  f"URL: {url}\n"
-                  f"Status: {info['status']} | Title: {info['title'] or 'N/A'}\n"
-                  f"Visible fields: {info['inputs_found']} | Creds matched: {info['has_creds']}\n"
-                  f"M-Pesa default: {PROFILE['phone']}\n"
-                  f"Error: {info['error'] or 'None'}"
-              )
-              send_telegram(token, chat_id, msg)
-              print(json.dumps(entry, indent=2))
+              print(json.dumps(summary, indent=2))
               return 0
 
           if __name__ == "__main__":
