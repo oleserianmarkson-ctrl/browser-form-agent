@@ -86,6 +86,7 @@ jobs:
           import json
           import os
           import re
+          import subprocess
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -123,47 +124,68 @@ jobs:
           def clean_telegram_env():
               token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip().strip('"').strip("'")
               chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip().strip('"').strip("'")
+              if token.lower().startswith("bot") and ":" in token:
+                  token = token[3:]
               return token, chat_id
+
+          def write_telegram_status(status):
+              os.makedirs("artifacts", exist_ok=True)
+              with open("artifacts/telegram_status.txt", "w", encoding="utf-8") as f:
+                  f.write(status + "\n")
 
           def notify_telegram(text, photo_path=None):
               token, chat_id = clean_telegram_env()
               if not token or not chat_id:
-                  print(f"Telegram skipped: token_present={bool(token)} chat_id_present={bool(chat_id)}")
-                  return
+                  msg = f"skipped:token={bool(token)},chat_id={bool(chat_id)}"
+                  print("Telegram", msg)
+                  write_telegram_status(msg)
+                  return False
+
+              sent_text = False
               try:
                   url = f"https://api.telegram.org/bot{token}/sendMessage"
                   data = urllib.parse.urlencode({"chat_id": chat_id, "text": text[:4000]}).encode()
                   req = urllib.request.Request(url, data=data)
                   with urllib.request.urlopen(req, timeout=20) as resp:
-                      print("Telegram sendMessage:", resp.read().decode("utf-8", errors="replace"))
+                      body = resp.read().decode("utf-8", errors="replace")
+                      print("Telegram sendMessage:", body)
+                      sent_text = '"ok":true' in body.replace(" ", "").lower()
               except urllib.error.HTTPError as e:
-                  print(f"Telegram sendMessage HTTP {e.code}: {e.read().decode('utf-8', errors='replace')}")
+                  err = e.read().decode("utf-8", errors="replace")
+                  print(f"Telegram sendMessage HTTP {e.code}: {err}")
               except Exception as e:
                   print(f"Telegram sendMessage failed: {e}")
 
+              if not sent_text:
+                  res = subprocess.run(
+                      [
+                          "curl", "-sS", "-X", "POST",
+                          f"https://api.telegram.org/bot{token}/sendMessage",
+                          "-d", f"chat_id={chat_id}",
+                          "--data-urlencode", f"text={text[:4000]}",
+                      ],
+                      capture_output=True, text=True, timeout=25,
+                  )
+                  print("Telegram curl sendMessage:", res.stdout.strip(), res.stderr.strip())
+                  sent_text = '"ok":true' in (res.stdout or "").replace(" ", "").lower()
+
+              sent_photo = False
               if photo_path and os.path.exists(photo_path):
-                  try:
-                      boundary = "----AgentBoundary7MA4YWxkTrZu0gW"
-                      with open(photo_path, "rb") as f:
-                          img = f.read()
-                      body = (
-                          f"--{boundary}\r\n"
-                          f'Content-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
-                          f"--{boundary}\r\n"
-                          f'Content-Disposition: form-data; name="photo"; filename="capture.png"\r\n'
-                          f"Content-Type: image/png\r\n\r\n"
-                      ).encode() + img + f"\r\n--{boundary}--\r\n".encode()
-                      req = urllib.request.Request(
+                  res = subprocess.run(
+                      [
+                          "curl", "-sS", "-X", "POST",
                           f"https://api.telegram.org/bot{token}/sendPhoto",
-                          data=body,
-                          headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-                      )
-                      with urllib.request.urlopen(req, timeout=30) as resp:
-                          print("Telegram sendPhoto:", resp.read().decode("utf-8", errors="replace"))
-                  except urllib.error.HTTPError as e:
-                      print(f"Telegram sendPhoto HTTP {e.code}: {e.read().decode('utf-8', errors='replace')}")
-                  except Exception as e:
-                      print(f"Telegram sendPhoto failed: {e}")
+                          "-F", f"chat_id={chat_id}",
+                          "-F", f"photo=@{photo_path}",
+                      ],
+                      capture_output=True, text=True, timeout=35,
+                  )
+                  print("Telegram curl sendPhoto:", res.stdout.strip(), res.stderr.strip())
+                  sent_photo = '"ok":true' in (res.stdout or "").replace(" ", "").lower()
+
+              status = f"text_ok={sent_text},photo_ok={sent_photo}"
+              write_telegram_status(status)
+              return sent_text
 
           def dismiss_cookie_banner(page):
               selectors = [
@@ -491,7 +513,6 @@ jobs:
               profile = load_json_env("PROFILE_JSON", {})
 
               url = override or targets[int(state.get("index", 0)) % len(targets)]
-              dom = domain_of(url)
               registered = set(state.get("registered_domains", []))
               registered.add("triaba.com")
               state["registered_domains"] = sorted(registered)
@@ -580,6 +601,40 @@ jobs:
               notify_telegram(summary, shot_path)
           EOF
           python browser_agent.py
+
+      - name: Notify Telegram (guaranteed fallback)
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          STATUS_FILE="artifacts/telegram_status.txt"
+          if [ -f "$STATUS_FILE" ] && grep -q "text_ok=True" "$STATUS_FILE"; then
+            echo "Telegram already delivered by browser_agent.py ($(cat "$STATUS_FILE"))"
+            exit 0
+          fi
+
+          TOKEN=$(printf '%s' "$TELEGRAM_BOT_TOKEN" | tr -d '\r\n' | sed -e 's/^["'\''[:space:]]*//' -e 's/["'\''[:space:]]*$//')
+          CHAT_ID=$(printf '%s' "$TELEGRAM_CHAT_ID" | tr -d '\r\n' | sed -e 's/^["'\''[:space:]]*//' -e 's/["'\''[:space:]]*$//')
+          case "$TOKEN" in
+            bot*:*) TOKEN="${TOKEN#bot}" ;;
+          esac
+
+          if [ -z "$TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "Telegram fallback skipped: missing token or chat_id"
+            exit 0
+          fi
+
+          curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+            -d "chat_id=${CHAT_ID}" \
+            --data-urlencode "text=Agent run finished (${GITHUB_WORKFLOW} #${GITHUB_RUN_NUMBER}, status=${GITHUB_JOB})"
+          echo ""
+          if [ -f "artifacts/03_before_submit.png" ]; then
+            curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
+              -F "chat_id=${CHAT_ID}" \
+              -F "photo=@artifacts/03_before_submit.png"
+            echo ""
+          fi
 
       - name: Upload screenshots
         if: always()
