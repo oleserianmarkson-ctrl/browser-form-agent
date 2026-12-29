@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       target_url:
-        description: "Optional override URL (blank uses login-first target)"
+        description: "Optional override URL (blank uses ACTIVE_TARGETS_JSON)"
         required: false
         default: ""
       dry_run:
@@ -17,25 +17,32 @@ on:
       max_steps:
         description: "Max multi-step survey pages to advance per run"
         required: false
-        default: "8"
+        default: "10"
 
 permissions:
   contents: write
+
+concurrency:
+  group: browser-form-agent
+  cancel-in-progress: false
 
 jobs:
   run-agent:
     runs-on: ubuntu-latest
     env:
-      TARGETS_JSON: '["https://app.survey-pesa.co.ke/login", "https://www.triaba.com/ke/Log-in"]'
+      TARGETS_JSON: '["https://www.triaba.com/ke/Log-in", "https://app.survey-pesa.co.ke/login"]'
       ACTIVE_TARGETS_JSON: '["https://www.triaba.com/ke/Log-in"]'
       STATE_FILE: "browser_agent_state.json"
       SIGNUP_CREDENTIALS_JSON: ${{ secrets.SIGNUP_CREDENTIALS_JSON }}
+      STORAGE_STATE_JSON: ${{ secrets.STORAGE_STATE_JSON }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GROQ_MODEL: "llama-3.3-70b-versatile"
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      PROFILE_JSON: '{"full_name":"Markson Oleserian","email":"oleserianmarkson@gmail.com","username":"markson_oleserian","phone":"140270919","country_code":"+254","gender":"Male","birth_year":"2004","age":"22","birth_month":"1","birth_day":"1","postal_code":"50203","city":"Kapsokwony","county":"Bungoma","country":"Kenya","education":"Secondary / Form 4 (KCSE 8-4-4)","employment":"Student / Part-time Digital Creator","interests":["technology","software development","finance","agriculture","education"]}'
+      PROFILE_JSON: '{"full_name":"Markson Oleserian","email":"oleserianmarkson@gmail.com","username":"markson_oleserian","phone":"140270919","country_code":"+254","gender":"Male","birth_year":"2004","age":"22","birth_month":"1","birth_day":"1","postal_code":"50203","city":"Kapsokwony","county":"Bungoma","country":"Kenya","education":"Secondary / Form 4 (KCSE 8-4-4)","employment":"Student, Software Developer & Researcher","bio":"I am Markson Oleserian, a 22-year-old software developer from Bungoma County, Kenya. I build assistive apps such as the Blind Academy app to support blind and visually impaired learners. I am also a student researcher with strong interests in medicine and health sciences, as well as history.","interests":["software development","assistive technology","Blind Academy app","medicine and health research","history","finance","agriculture","education"]}'
       DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
       OVERRIDE_URL: ${{ github.event.inputs.target_url || '' }}
-      MAX_STEPS: ${{ github.event.inputs.max_steps || '8' }}
+      MAX_STEPS: ${{ github.event.inputs.max_steps || '10' }}
 
     steps:
       - name: Checkout repository
@@ -48,6 +55,8 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
           python -m pip install --upgrade pip
           pip install playwright pillow
           python -m playwright install chromium
@@ -109,6 +118,18 @@ jobs:
               },
           }
 
+          HEADLESS_BLOCK_MARKERS = (
+              "just a moment",
+              "checking your browser",
+              "verify you are human",
+              "enable javascript and cookies",
+              "access denied",
+              "attention required",
+              "cloudflare",
+              "captcha",
+              "bot detection",
+          )
+
           def load_json_env(name, fallback):
               raw = os.environ.get(name, "").strip()
               if not raw:
@@ -149,11 +170,7 @@ jobs:
                   req = urllib.request.Request(url, data=data)
                   with urllib.request.urlopen(req, timeout=20) as resp:
                       body = resp.read().decode("utf-8", errors="replace")
-                      print("Telegram sendMessage:", body)
                       sent_text = '"ok":true' in body.replace(" ", "").lower()
-              except urllib.error.HTTPError as e:
-                  err = e.read().decode("utf-8", errors="replace")
-                  print(f"Telegram sendMessage HTTP {e.code}: {err}")
               except Exception as e:
                   print(f"Telegram sendMessage failed: {e}")
 
@@ -167,7 +184,6 @@ jobs:
                       ],
                       capture_output=True, text=True, timeout=25,
                   )
-                  print("Telegram curl sendMessage:", res.stdout.strip(), res.stderr.strip())
                   sent_text = '"ok":true' in (res.stdout or "").replace(" ", "").lower()
 
               sent_photo = False
@@ -181,12 +197,50 @@ jobs:
                       ],
                       capture_output=True, text=True, timeout=35,
                   )
-                  print("Telegram curl sendPhoto:", res.stdout.strip(), res.stderr.strip())
                   sent_photo = '"ok":true' in (res.stdout or "").replace(" ", "").lower()
 
               status = f"text_ok={sent_text},photo_ok={sent_photo}"
               write_telegram_status(status)
               return sent_text
+
+          def ask_groq(prompt, system_prompt="You answer survey and profile questions concisely and accurately as the user. Return only the answer text, no quotes or extra commentary."):
+              api_key = os.environ.get("GROQ_API_KEY", "").strip()
+              if not api_key:
+                  return None
+              model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+              payload = {
+                  "model": model,
+                  "messages": [
+                      {"role": "system", "content": system_prompt},
+                      {"role": "user", "content": prompt[:2500]},
+                  ],
+                  "temperature": 0.2,
+                  "max_tokens": 120,
+              }
+              try:
+                  req = urllib.request.Request(
+                      "https://api.groq.com/openai/v1/chat/completions",
+                      data=json.dumps(payload).encode("utf-8"),
+                      headers={
+                          "Authorization": f"Bearer {api_key}",
+                          "Content-Type": "application/json",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                      return (data["choices"][0]["message"]["content"] or "").strip()
+              except Exception as e:
+                  print(f"Groq API error: {e}")
+                  return None
+
+          def is_headless_detected(page):
+              try:
+                  title = (page.title() or "").lower()
+                  body = (page.inner_text("body") or "")[:3000].lower()
+                  combined = title + " " + body
+                  return any(marker in combined for marker in HEADLESS_BLOCK_MARKERS)
+              except Exception:
+                  return False
 
           def dismiss_cookie_banner(page):
               selectors = [
@@ -203,9 +257,9 @@ jobs:
               for sel in selectors:
                   try:
                       loc = page.locator(sel).first
-                      if loc.is_visible(timeout=500):
+                      if loc.is_visible(timeout=400):
                           loc.click(timeout=1200)
-                          page.wait_for_timeout(350)
+                          page.wait_for_timeout(300)
                           return True
                   except Exception:
                       continue
@@ -214,24 +268,30 @@ jobs:
           def find_creds(creds_map, url):
               dom = domain_of(url)
               host = urllib.parse.urlparse(url).netloc.lower()
-              for key in (host, dom, f"www.{dom}", "app.survey-pesa.co.ke", "triaba.com"):
+              for key in (host, dom, f"www.{dom}", "triaba.com", "app.survey-pesa.co.ke"):
                   if key in creds_map and isinstance(creds_map[key], dict):
                       return creds_map[key]
-              for k, v in creds_map.items():
-                  if k in host or dom in k:
-                      return v
               return {}
 
           def is_logged_in(page):
               url_l = page.url.lower()
+              if any(bad in url_l for bad in ("log-in", "login", "join", "register", "signup")):
+                  return False
               if any(k in url_l for k in ("dashboard", "panel", "surveys", "account", "member", "home")):
-                  if "log-in" not in url_l and "login" not in url_l and "join" not in url_l:
+                  return page.locator("input[type='password']").count() == 0
+              try:
+                  logout_count = page.locator(
+                      "a:has-text('Log out'), a:has-text('Logout'), a:has-text('Sign out'), button:has-text('Log out'), button:has-text('Sign out')"
+                  ).count()
+                  if logout_count > 0:
                       return True
-              return page.locator("input[type='password']").count() == 0 and any(
-                  k in url_l for k in ("triaba.com/ke/", "survey-pesa.co.ke/")
-              )
+              except Exception:
+                  pass
+              return False
 
           def attempt_login(page, creds, base_url):
+              if is_logged_in(page):
+                  return True, f"session_active:{urllib.parse.urlparse(page.url).path or '/'}"
               email = (creds.get("email") or "").strip()
               password = creds.get("password") or ""
               if not email or not password:
@@ -239,23 +299,20 @@ jobs:
 
               dom = domain_of(base_url)
               hints = SITE_HINTS.get(dom, {})
-              candidates = []
-              for u in [base_url] + hints.get("login_urls", []):
-                  if u not in candidates:
-                      candidates.append(u)
+              candidates = list(dict.fromkeys([base_url] + hints.get("login_urls", [])))
 
               for candidate in candidates:
                   try:
                       if page.url != candidate:
                           page.goto(candidate, wait_until="domcontentloaded", timeout=25000)
                           dismiss_cookie_banner(page)
+                      if is_logged_in(page):
+                          return True, f"session_active:{urllib.parse.urlparse(page.url).path or '/'}"
                       email_loc = page.locator(
                           "input[type='email'], input[name*='email' i], input[id*='email' i], input[name*='user' i], input[type='text']"
                       ).first
                       pass_loc = page.locator("input[type='password']").first
                       if pass_loc.count() == 0:
-                          if is_logged_in(page):
-                              return True, f"session_active:{urllib.parse.urlparse(page.url).path or '/'}"
                           continue
                       if email_loc.count() > 0:
                           email_loc.fill(email, timeout=4000)
@@ -265,10 +322,11 @@ jobs:
                       ).first
                       if btn.count() > 0:
                           btn.click(timeout=5000)
-                          page.wait_for_timeout(2500)
+                          page.wait_for_timeout(3000)
                       if is_logged_in(page):
-                          return True, f"login:{urllib.parse.urlparse(page.url).path or '/'}"
-                  except Exception:
+                          return True, f"login_ok:{urllib.parse.urlparse(page.url).path or '/'}"
+                  except Exception as e:
+                      print(f"Login attempt error on {candidate}: {e}")
                       continue
               return False, "login_failed"
 
@@ -294,36 +352,42 @@ jobs:
                   return str(profile.get("birth_year", "2004"))
               if re.search(r"\bage\b", q):
                   return str(profile.get("age", "22"))
+              if any(k in q for k in ("about", "bio", "describe yourself", "profile", "introduction")):
+                  return str(profile.get("bio", ""))
               if any(k in q for k in ("education", "school", "level")):
-                  return "Secondary / Form 4 (KCSE 8-4-4)"
-              if any(k in q for k in ("coding", "python", "programming", "tech", "software")):
-                  return "Intermediate experience with Python, Kotlin, and web applications"
-              if any(k in q for k in ("agric", "farm", "crop", "livestock")):
-                  return "Smallholder farming and agriculture in Mount Elgon / Bungoma"
+                  return str(profile.get("education", "Secondary / Form 4 (KCSE 8-4-4)"))
+              if any(k in q for k in ("medicine", "health", "medical", "research")):
+                  return "Student researcher interested in medicine, health sciences, and accessible technology."
+              if any(k in q for k in ("history", "historical")):
+                  return "Well acquainted with history and historical research."
+              if any(k in q for k in ("coding", "python", "programming", "tech", "software", "app", "blind")):
+                  return "Software developer building assistive apps like the Blind Academy app for visually impaired learners."
               if any(k in q for k in ("bank", "mpesa", "mobile money", "payment")):
                   return "M-Pesa"
               if any(k in q for k in ("agree", "consent", "confirm", "terms", "privacy")):
-                  return True
+                  return "Yes"
+
+              groq_ans = ask_groq(
+                  f"User profile: {json.dumps(profile)}\n\nSurvey/form question: {text}\n\nProvide a short, direct, realistic answer."
+              )
+              if groq_ans:
+                  return groq_ans
               return "Yes"
 
           def score_radio_option(label_text, group_text):
               txt = (label_text or "").strip().lower()
               grp = (group_text or "").strip().lower()
-              if any(k in grp for k in ("gender", "sex")):
-                  if re.search(r"\bmale\b", txt) and "female" not in txt:
-                      return 100
-              if any(k in grp for k in ("country", "location", "residence")):
-                  if "kenya" in txt:
-                      return 100
-              if any(k in grp for k in ("payment", "payout", "mobile money")):
-                  if "m-pesa" in txt or "mpesa" in txt:
-                      return 100
-              if any(k in grp for k in ("education", "qualification", "school")):
-                  if any(k in txt for k in ("secondary", "high school", "form 4", "kcse")):
-                      return 95
-              if any(k in grp for k in ("interest", "sector", "industry", "skills")):
-                  if any(k in txt for k in ("tech", "it", "software", "finance", "agric", "educat")):
-                      return 90
+              if any(k in grp for k in ("gender", "sex")) and re.search(r"\bmale\b", txt) and "female" not in txt:
+                  return 100
+              if any(k in grp for k in ("country", "location", "residence")) and "kenya" in txt:
+                  return 100
+              if any(k in grp for k in ("payment", "payout", "mobile money")) and ("m-pesa" in txt or "mpesa" in txt):
+                  return 100
+              if any(k in grp for k in ("education", "qualification", "school")) and any(k in txt for k in ("secondary", "high school", "form 4", "kcse")):
+                  return 95
+              if any(k in grp for k in ("interest", "sector", "industry", "skills", "field")):
+                  if any(k in txt for k in ("tech", "software", "it", "medicine", "health", "history", "research", "educat", "finance")):
+                      return 92
               if any(bad in txt for bad in ("prefer not to say", "none of the above", "decline", "refuse", "opt out")):
                   return -50
               if any(good in txt for good in ("agree", "accept", "yes", "continue")):
@@ -340,12 +404,11 @@ jobs:
               except Exception:
                   pass
               try:
-                  parent_txt = (radio.locator("xpath=ancestor::*[self::label or self::li or self::div][1]").inner_text(timeout=300) or "").strip()
-                  return parent_txt[:160]
+                  return (radio.locator("xpath=ancestor::*[self::label or self::li or self::div][1]").inner_text(timeout=300) or "").strip()[:160]
               except Exception:
                   return ""
 
-          def check_boxes_and_radios(page, profile):
+          def check_boxes_and_radios(page, profile, qa_log):
               checked = 0
 
               checkboxes = page.locator("input[type='checkbox']")
@@ -354,12 +417,13 @@ jobs:
                   try:
                       if not cb.is_visible(timeout=300):
                           continue
-                      label_txt = get_radio_label(page, cb).lower()
-                      if any(bad in label_txt for bad in ("newsletter", "marketing", "promotional", "unsubscribe", "spam")):
+                      label_txt = get_radio_label(page, cb)
+                      if any(bad in label_txt.lower() for bad in ("newsletter", "marketing", "promotional", "unsubscribe", "spam")):
                           continue
                       if not cb.is_checked():
                           cb.check(force=True, timeout=1500)
                           checked += 1
+                          qa_log.append(f"[Check] {label_txt[:80]}")
                   except Exception:
                       continue
 
@@ -379,17 +443,26 @@ jobs:
                   try:
                       if any(o.is_checked() for o in opts):
                           continue
-                      best_opt = None
+                      labels = [get_radio_label(page, o) for o in opts]
+                      best_idx = None
                       best_score = -999
-                      for o in opts:
-                          lbl = get_radio_label(page, o)
+                      for idx, lbl in enumerate(labels):
                           sc = score_radio_option(lbl, name)
                           if sc > best_score:
                               best_score = sc
-                              best_opt = o
-                      if best_opt is not None:
-                          best_opt.check(force=True, timeout=1500)
+                              best_idx = idx
+                      if best_score < 80 and os.environ.get("GROQ_API_KEY", "").strip() and labels:
+                          pick = ask_groq(
+                              f"Profile: {json.dumps(profile)}\nGroup: {name}\nOptions: {labels}\nReply with ONLY the exact option number (0 to {len(labels)-1})."
+                          )
+                          if pick and pick.strip().isdigit():
+                              pidx = int(pick.strip())
+                              if 0 <= pidx < len(opts):
+                                  best_idx = pidx
+                      if best_idx is not None:
+                          opts[best_idx].check(force=True, timeout=1500)
                           checked += 1
+                          qa_log.append(f"[Radio {name[:30]}] -> {labels[best_idx][:80]}")
                   except Exception:
                       continue
 
@@ -397,41 +470,43 @@ jobs:
               for i in range(min(selects.count(), 25)):
                   s = selects.nth(i)
                   try:
-                      if not s.is_visible(timeout=300):
-                          continue
-                      if (s.input_value() or "").strip():
+                      if not s.is_visible(timeout=300) or (s.input_value() or "").strip():
                           continue
                       options = s.locator("option")
                       preferred = []
                       fallback = None
-                      for j in range(1, min(options.count(), 25)):
+                      chosen_txt = ""
+                      for j in range(1, min(options.count(), 30)):
                           opt_val = (options.nth(j).get_attribute("value") or "").strip()
                           opt_txt = (options.nth(j).inner_text() or "").strip()
                           if not opt_val or opt_txt.lower() in ("select", "choose", "--", "please select"):
                               continue
                           if fallback is None:
-                              fallback = opt_val
+                              fallback = (opt_val, opt_txt)
                           sc = score_radio_option(opt_txt, s.get_attribute("name") or "")
                           if sc >= 80:
-                              preferred.append((sc, opt_val))
-                      chosen = sorted(preferred, reverse=True)[0][1] if preferred else fallback
-                      if chosen:
-                          s.select_option(chosen)
+                              preferred.append((sc, opt_val, opt_txt))
+                      if preferred:
+                          _, chosen_val, chosen_txt = sorted(preferred, reverse=True)[0]
+                          s.select_option(chosen_val)
                           checked += 1
+                          qa_log.append(f"[Select] -> {chosen_txt[:80]}")
+                      elif fallback:
+                          s.select_option(fallback[0])
+                          checked += 1
+                          qa_log.append(f"[Select] -> {fallback[1][:80]}")
                   except Exception:
                       continue
 
               return checked
 
-          def answer_open_questions(page, profile):
+          def answer_open_questions(page, profile, qa_log):
               answered = 0
               inputs = page.locator("input[type='text'], input[type='number'], input[type='tel'], textarea")
               for i in range(min(inputs.count(), 30)):
                   el = inputs.nth(i)
                   try:
-                      if not el.is_visible(timeout=300):
-                          continue
-                      if (el.input_value() or "").strip():
+                      if not el.is_visible(timeout=300) or (el.input_value() or "").strip():
                           continue
                       hint = " ".join(
                           filter(
@@ -445,9 +520,10 @@ jobs:
                           )
                       )
                       ans = answer_for_question(hint, profile)
-                      if isinstance(ans, str):
+                      if isinstance(ans, str) and ans.strip():
                           el.fill(ans, timeout=1500)
                           answered += 1
+                          qa_log.append(f"[Q: {hint[:50] or 'field'}] -> {ans[:90]}")
                   except Exception:
                       continue
               return answered
@@ -455,16 +531,17 @@ jobs:
           def discover_surveys(page):
               links = []
               try:
-                  anchors = page.locator("a[href]")
-                  for i in range(min(anchors.count(), 120)):
-                      href = (anchors.nth(i).get_attribute("href") or "").strip()
-                      txt = (anchors.nth(i).inner_text(timeout=200) or "").strip()
+                  anchors = page.locator("a[href], button[data-href], [role='link']")
+                  for i in range(min(anchors.count(), 140)):
+                      el = anchors.nth(i)
+                      href = (el.get_attribute("href") or el.get_attribute("data-href") or "").strip()
+                      txt = (el.inner_text(timeout=200) or "").strip()
                       combo = (href + " " + txt).lower()
                       if any(k in combo for k in ("survey", "study", "invite", "panel", "reward", "start", "take")):
-                          if any(skip in combo for skip in ("logout", "sign out", "privacy", "terms", "faq", "join")):
+                          if any(skip in combo for skip in ("logout", "sign out", "privacy", "terms", "faq", "join", "register")):
                               continue
-                          full = urllib.parse.urljoin(page.url, href)
-                          if full not in links and full.startswith(("http://", "https://")):
+                          full = urllib.parse.urljoin(page.url, href) if href else ""
+                          if full and full not in links and full.startswith(("http://", "https://")):
                               links.append(full)
               except Exception:
                   pass
@@ -490,15 +567,103 @@ jobs:
 
               submit_btn = page.locator("button[type='submit'], input[type='submit'], button:has-text('Submit'), button:has-text('Finish')").first
               if submit_btn.count() > 0 and submit_btn.is_visible():
+                  page.screenshot(path="artifacts/03_before_submit.png", full_page=False)
                   if dry_run:
                       return False, "submit_dry_run"
                   try:
                       submit_btn.click(timeout=4000)
-                      page.wait_for_timeout(2000)
+                      page.wait_for_timeout(2500)
+                      page.screenshot(path="artifacts/04_after_submit.png", full_page=False)
                       return False, "submitted"
-                  except Exception:
+                  except Exception as e:
+                      print(f"Submit error: {e}")
                       return False, "submit_error"
               return False, "none"
+
+          def run_browser_session(url, creds, profile, state, dry_run, max_steps, headless):
+              qa_log = []
+              storage_raw = os.environ.get("STORAGE_STATE_JSON", "").strip()
+              context_kwargs = {"viewport": {"width": 1280, "height": 800}}
+              if storage_raw:
+                  try:
+                      state_file_tmp = "artifacts/storage_state.json"
+                      with open(state_file_tmp, "w", encoding="utf-8") as f:
+                          f.write(storage_raw)
+                      context_kwargs["storage_state"] = state_file_tmp
+                  except Exception:
+                      pass
+
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(headless=headless)
+                  context = browser.new_context(**context_kwargs)
+                  page = context.new_page()
+                  page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                  dismiss_cookie_banner(page)
+                  page.screenshot(path="artifacts/01_loaded.png", full_page=False)
+
+                  detected = is_headless_detected(page)
+                  if headless and detected:
+                      browser.close()
+                      return {"headless_detected": True}
+
+                  logged_in_flag, nav_note = attempt_login(page, creds, url)
+                  dismiss_cookie_banner(page)
+
+                  surveys = []
+                  clicked_survey = None
+                  checked_total = 0
+                  answered_total = 0
+                  steps_taken = 0
+                  submit_status = "none"
+                  gate = "ok" if logged_in_flag else "login_failed"
+
+                  if logged_in_flag:
+                      surveys = discover_surveys(page)
+                      completed = set(state.get("completed_surveys", []))
+                      next_survey = next((s for s in surveys if s not in completed), None)
+                      if next_survey and next_survey != page.url:
+                          try:
+                              page.goto(next_survey, wait_until="domcontentloaded", timeout=25000)
+                              dismiss_cookie_banner(page)
+                              clicked_survey = next_survey
+                          except Exception:
+                              pass
+
+                      for _ in range(max_steps):
+                          c = check_boxes_and_radios(page, profile, qa_log)
+                          a = answer_open_questions(page, profile, qa_log)
+                          checked_total += c
+                          answered_total += a
+                          moved, status = click_next_or_submit(page, dry_run)
+                          submit_status = status
+                          if moved:
+                              steps_taken += 1
+                              dismiss_cookie_banner(page)
+                          else:
+                              if status == "submitted" and clicked_survey:
+                                  completed.add(clicked_survey)
+                                  state["completed_surveys"] = sorted(completed)[-100:]
+                              break
+
+                  page.screenshot(path="artifacts/03_before_submit.png", full_page=False)
+                  final_url = page.url
+                  browser.close()
+
+              return {
+                  "headless_detected": False,
+                  "headless_used": headless,
+                  "logged_in": logged_in_flag,
+                  "nav_note": nav_note,
+                  "surveys": surveys,
+                  "clicked_survey": clicked_survey,
+                  "checked_total": checked_total,
+                  "answered_total": answered_total,
+                  "steps_taken": steps_taken,
+                  "submit_status": submit_status,
+                  "gate": gate,
+                  "final_url": final_url,
+                  "qa_log": qa_log,
+              }
 
           def main():
               os.makedirs("artifacts", exist_ok=True)
@@ -507,82 +672,26 @@ jobs:
                   state = json.load(f)
 
               targets = load_json_env("ACTIVE_TARGETS_JSON", ["https://www.triaba.com/ke/Log-in"])
+              if not targets:
+                  targets = ["https://www.triaba.com/ke/Log-in"]
+
               override = os.environ.get("OVERRIDE_URL", "").strip()
               dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
-              max_steps = max(1, int(os.environ.get("MAX_STEPS", "8") or "8"))
+              max_steps = max(1, int(os.environ.get("MAX_STEPS", "10") or "10"))
               creds_map = load_json_env("SIGNUP_CREDENTIALS_JSON", {})
               profile = load_json_env("PROFILE_JSON", {})
 
               url = override or targets[int(state.get("index", 0)) % len(targets)]
-              registered = set(state.get("registered_domains", []))
-              registered.add("triaba.com")
-              state["registered_domains"] = sorted(registered)
-              registered_flag = True
+              creds = find_creds(creds_map, url)
 
-              headless = True
-              logged_in_flag = False
-              nav_note = "skip_signup"
-              checked_total = 0
-              answered_total = 0
-              steps_taken = 0
-              surveys = []
-              clicked_survey = None
-              submit_status = "none"
-              gate = "login_required"
-              final_url = url
-              shot_path = "artifacts/03_before_submit.png"
               error_note = ""
-
+              result = None
               try:
-                  with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=headless)
-                      context = browser.new_context(viewport={"width": 1280, "height": 800})
-                      page = context.new_page()
-
-                      page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                      dismiss_cookie_banner(page)
-                      page.screenshot(path="artifacts/01_loaded.png", full_page=False)
-
-                      creds = find_creds(creds_map, url)
-                      logged_in_flag, nav_note = attempt_login(page, creds, url)
-                      dismiss_cookie_banner(page)
-
-                      if logged_in_flag:
-                          gate = "ok"
-                          surveys = discover_surveys(page)
-                          completed = set(state.get("completed_surveys", []))
-                          next_survey = next((s for s in surveys if s not in completed), None)
-                          if next_survey and next_survey != page.url:
-                              try:
-                                  page.goto(next_survey, wait_until="domcontentloaded", timeout=25000)
-                                  dismiss_cookie_banner(page)
-                                  clicked_survey = next_survey
-                              except Exception:
-                                  pass
-
-                          for _ in range(max_steps):
-                              c = check_boxes_and_radios(page, profile)
-                              a = answer_open_questions(page, profile)
-                              checked_total += c
-                              answered_total += a
-                              moved, status = click_next_or_submit(page, dry_run)
-                              submit_status = status
-                              if moved:
-                                  steps_taken += 1
-                                  dismiss_cookie_banner(page)
-                              else:
-                                  if status == "submitted" and clicked_survey:
-                                      completed.add(clicked_survey)
-                                      state["completed_surveys"] = sorted(completed)[-100:]
-                                  break
-                      else:
-                          gate = "login_failed"
-
-                      page.screenshot(path=shot_path, full_page=False)
-                      final_url = page.url
-                      browser.close()
+                  result = run_browser_session(url, creds, profile, state, dry_run, max_steps, headless=True)
+                  if result.get("headless_detected"):
+                      print("Headless detection triggered — retrying with headless=False (Xvfb).")
+                      result = run_browser_session(url, creds, profile, state, dry_run, max_steps, headless=False)
               except Exception as exc:
-                  gate = "error"
                   error_note = f"{type(exc).__name__}: {exc}"
                   print(traceback.format_exc())
 
@@ -592,28 +701,40 @@ jobs:
               with open(state_path, "w", encoding="utf-8") as f:
                   json.dump(state, f, indent=2)
 
-              mode_label = "Skipped Submit" if dry_run else "Live"
-              summary = (
-                  f"Run Summary ({mode_label})\n"
-                  f"URL: {final_url}\n"
-                  f"Headless: {headless}\n"
-                  f"Registered: {registered_flag} | Logged in: {logged_in_flag}\n"
-                  f"Found: {len(surveys)} survey/form link(s)\n"
-                  f"Survey opened: {clicked_survey or 'none'}\n"
-                  f"Steps (Next): {steps_taken} | Submit: {submit_status}\n"
-                  f"Questions answered: {answered_total} | Checked: {checked_total}\n"
-                  f"Signup nav: {nav_note}\n"
-                  f"Gate: {gate}"
-              )
-              if error_note:
-                  summary += f"\nError: {error_note[:500]}"
+              if result and not error_note:
+                  qa_preview = "\n".join(result["qa_log"][:15]) if result["qa_log"] else "No questions answered."
+                  mode_label = "Dry Run" if dry_run else "Live Submitted"
+                  summary = (
+                      f"Run Summary ({mode_label})\n"
+                      f"URL: {result['final_url']}\n"
+                      f"Headless: {result['headless_used']} | Logged in: {result['logged_in']}\n"
+                      f"Found: {len(result['surveys'])} survey(s) | Opened: {result['clicked_survey'] or 'none'}\n"
+                      f"Steps (Next): {result['steps_taken']} | Submit: {result['submit_status']}\n"
+                      f"Answered: {result['answered_total']} | Checked: {result['checked_total']}\n"
+                      f"Nav: {result['nav_note']} | Gate: {result['gate']}\n\n"
+                      f"Answers Log:\n{qa_preview}"
+                  )
+              else:
+                  summary = f"Run Summary (Error)\nURL: {url}\nError: {error_note[:500]}"
+
               print(summary)
-              chosen_photo = shot_path if os.path.exists(shot_path) else ("artifacts/01_loaded.png" if os.path.exists("artifacts/01_loaded.png") else None)
-              notify_telegram(summary, chosen_photo)
-              if gate == "error":
+              photo = (
+                  "artifacts/04_after_submit.png"
+                  if os.path.exists("artifacts/04_after_submit.png")
+                  else "artifacts/03_before_submit.png"
+                  if os.path.exists("artifacts/03_before_submit.png")
+                  else "artifacts/01_loaded.png"
+                  if os.path.exists("artifacts/01_loaded.png")
+                  else None
+              )
+              notify_telegram(summary, photo)
+              if error_note:
                   raise SystemExit(1)
+
+          if __name__ == "__main__":
+              main()
           EOF
-          python browser_agent.py
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" python browser_agent.py
 
       - name: Notify Telegram (guaranteed fallback)
         if: always()
@@ -635,22 +756,19 @@ jobs:
 
           [ -z "$TOKEN" ] || [ -z "$CHAT_ID" ] && exit 0
 
-          MSG="Agent run finished (${GITHUB_WORKFLOW} #${GITHUB_RUN_NUMBER}, job=${GITHUB_JOB}) - fallback notification"
+          MSG="Agent run finished (${GITHUB_WORKFLOW} #${GITHUB_RUN_NUMBER}) - fallback notification"
           curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
             -d "chat_id=${CHAT_ID}" \
             --data-urlencode "text=${MSG}"
           echo ""
-          if [ -f "artifacts/03_before_submit.png" ]; then
-            curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
-              -F "chat_id=${CHAT_ID}" \
-              -F "photo=@artifacts/03_before_submit.png"
-            echo ""
-          elif [ -f "artifacts/01_loaded.png" ]; then
-            curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
-              -F "chat_id=${CHAT_ID}" \
-              -F "photo=@artifacts/01_loaded.png"
-            echo ""
-          fi
+          for f in artifacts/04_after_submit.png artifacts/03_before_submit.png artifacts/01_loaded.png; do
+            if [ -f "$f" ]; then
+              curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendPhoto" \
+                -F "chat_id=${CHAT_ID}" \
+                -F "photo=@${f}"
+              break
+            fi
+          done
 
       - name: Upload screenshots
         if: always()
@@ -668,5 +786,6 @@ jobs:
           git add "${STATE_FILE}"
           if ! git diff --cached --quiet; then
             git commit -m "chore: update browser agent state [skip ci]"
+            git pull --rebase || true
             git push
           fi
