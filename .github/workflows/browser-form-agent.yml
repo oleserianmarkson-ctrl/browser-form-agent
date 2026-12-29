@@ -273,9 +273,16 @@ jobs:
                       return creds_map[key]
               return {}
 
+          def is_info_or_contact_page(page):
+              url_l = page.url.lower()
+              title_l = (page.title() or "").lower()
+              return any(k in url_l or k in title_l for k in ("contact", "about", "privacy", "terms", "faq", "help"))
+
           def is_logged_in(page):
               url_l = page.url.lower()
               if any(bad in url_l for bad in ("log-in", "login", "join", "register", "signup")):
+                  return False
+              if is_info_or_contact_page(page):
                   return False
               if any(k in url_l for k in ("dashboard", "panel", "surveys", "account", "member", "home")):
                   return page.locator("input[type='password']").count() == 0
@@ -288,6 +295,21 @@ jobs:
               except Exception:
                   pass
               return False
+
+          def load_storage_state_if_valid():
+              storage_raw = os.environ.get("STORAGE_STATE_JSON", "").strip()
+              if not storage_raw:
+                  return None, "storage_state:missing"
+              try:
+                  parsed = json.loads(storage_raw)
+                  if not isinstance(parsed, dict) or ("cookies" not in parsed and "origins" not in parsed):
+                      return None, "storage_state:invalid_schema"
+                  state_file_tmp = "artifacts/storage_state.json"
+                  with open(state_file_tmp, "w", encoding="utf-8") as f:
+                      json.dump(parsed, f)
+                  return state_file_tmp, f"storage_state:loaded(cookies={len(parsed.get('cookies', []))})"
+              except Exception as e:
+                  return None, f"storage_state:parse_error({type(e).__name__})"
 
           def attempt_login(page, creds, base_url):
               if is_logged_in(page):
@@ -308,6 +330,9 @@ jobs:
                           dismiss_cookie_banner(page)
                       if is_logged_in(page):
                           return True, f"session_active:{urllib.parse.urlparse(page.url).path or '/'}"
+                      if is_info_or_contact_page(page):
+                          print(f"Skipping non-login info page: {page.url} ({page.title()})")
+                          continue
                       email_loc = page.locator(
                           "input[type='email'], input[name*='email' i], input[id*='email' i], input[name*='user' i], input[type='text']"
                       ).first
@@ -328,7 +353,7 @@ jobs:
                   except Exception as e:
                       print(f"Login attempt error on {candidate}: {e}")
                       continue
-              return False, "login_failed"
+              return False, f"login_failed@path={urllib.parse.urlparse(page.url).path or '/'}"
 
           def answer_for_question(text, profile):
               q = (text or "").lower()
@@ -475,7 +500,6 @@ jobs:
                       options = s.locator("option")
                       preferred = []
                       fallback = None
-                      chosen_txt = ""
                       for j in range(1, min(options.count(), 30)):
                           opt_val = (options.nth(j).get_attribute("value") or "").strip()
                           opt_txt = (options.nth(j).inner_text() or "").strip()
@@ -538,7 +562,7 @@ jobs:
                       txt = (el.inner_text(timeout=200) or "").strip()
                       combo = (href + " " + txt).lower()
                       if any(k in combo for k in ("survey", "study", "invite", "panel", "reward", "start", "take")):
-                          if any(skip in combo for skip in ("logout", "sign out", "privacy", "terms", "faq", "join", "register")):
+                          if any(skip in combo for skip in ("logout", "sign out", "privacy", "terms", "faq", "join", "register", "contact", "about")):
                               continue
                           full = urllib.parse.urljoin(page.url, href) if href else ""
                           if full and full not in links and full.startswith(("http://", "https://")):
@@ -582,16 +606,10 @@ jobs:
 
           def run_browser_session(url, creds, profile, state, dry_run, max_steps, headless):
               qa_log = []
-              storage_raw = os.environ.get("STORAGE_STATE_JSON", "").strip()
+              storage_path, storage_status = load_storage_state_if_valid()
               context_kwargs = {"viewport": {"width": 1280, "height": 800}}
-              if storage_raw:
-                  try:
-                      state_file_tmp = "artifacts/storage_state.json"
-                      with open(state_file_tmp, "w", encoding="utf-8") as f:
-                          f.write(storage_raw)
-                      context_kwargs["storage_state"] = state_file_tmp
-                  except Exception:
-                      pass
+              if storage_path:
+                  context_kwargs["storage_state"] = storage_path
 
               with sync_playwright() as p:
                   browser = p.chromium.launch(headless=headless)
@@ -604,8 +622,9 @@ jobs:
                   detected = is_headless_detected(page)
                   if headless and detected:
                       browser.close()
-                      return {"headless_detected": True}
+                      return {"headless_detected": True, "storage_status": storage_status}
 
+                  page_title = (page.title() or "").strip()
                   logged_in_flag, nav_note = attempt_login(page, creds, url)
                   dismiss_cookie_banner(page)
 
@@ -647,11 +666,15 @@ jobs:
 
                   page.screenshot(path="artifacts/03_before_submit.png", full_page=False)
                   final_url = page.url
+                  final_title = (page.title() or "").strip()
                   browser.close()
 
               return {
                   "headless_detected": False,
                   "headless_used": headless,
+                  "storage_status": storage_status,
+                  "initial_title": page_title,
+                  "final_title": final_title,
                   "logged_in": logged_in_flag,
                   "nav_note": nav_note,
                   "surveys": surveys,
@@ -707,6 +730,8 @@ jobs:
                   summary = (
                       f"Run Summary ({mode_label})\n"
                       f"URL: {result['final_url']}\n"
+                      f"Title: {result['final_title'] or result['initial_title'] or 'n/a'}\n"
+                      f"Session: {result['storage_status']}\n"
                       f"Headless: {result['headless_used']} | Logged in: {result['logged_in']}\n"
                       f"Found: {len(result['surveys'])} survey(s) | Opened: {result['clicked_survey'] or 'none'}\n"
                       f"Steps (Next): {result['steps_taken']} | Submit: {result['submit_status']}\n"
