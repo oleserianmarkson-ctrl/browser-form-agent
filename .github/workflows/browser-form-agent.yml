@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       dry_run:
-        description: "Skip final submit click (true/false)"
+        description: "Always false (auto-submit forced on)"
         required: false
         default: "false"
       max_steps:
@@ -30,16 +30,16 @@ jobs:
   run-agent:
     runs-on: ubuntu-latest
     env:
-      ACTIVE_TARGETS_JSON: '["https://www.triaba.com/ke/Log-in", "https://app.survey-pesa.co.ke/login"]'
+      ACTIVE_TARGETS_JSON: '["https://httpbin.org/forms/post"]'
       STATE_FILE: "browser_agent_state.json"
       GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS || secrets.GEMINI_API_KEY || vars.GEMINI_API_KEYS }}
       GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
-      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_KEY || secrets.GROQ_API_KEY }}
       GROQ_MODEL: ${{ vars.GROQ_MODEL || 'llama-3.3-70b-versatile' }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      PROFILE_JSON: '{"full_name":"Markson Oleserian","email":"oleserianmarkson@gmail.com","username":"markson_oleserian","phone":"140270919","country_code":"+254","gender":"Male","birth_year":"2004","age":"22","birth_month":"1","birth_day":"1","postal_code":"50203","city":"Kapsokwony","county":"Bungoma","country":"Kenya","education":"Secondary / Form 4 (KCSE 8-4-4)","employment":"Student, Software Developer & Researcher","bio":"I am Markson Oleserian, a 22-year-old software developer from Bungoma County, Kenya. I build assistive apps such as the Blind Academy app to support blind and visually impaired learners. I am also a student researcher with strong interests in medicine and health sciences, as well as history.","interests":["software development","assistive technology","Blind Academy app","medicine and health research","history","finance","agriculture","education"]}'
-      DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+      PROFILE_JSON: '{"full_name":"Markson Oleserian","email":"oleserianmarkson@gmail.com","username":"markson_oleserian","phone":"140270919","country_code":"+254","full_phone":"+254140270919","payment_method":"M-Pesa","mpesa_number":"+254140270919","gender":"Male","birth_year":"2004","birth_month":"1","birth_day":"1","birth_date":"2004-01-01","age":"22","postal_code":"50203","city":"Kapsokwony","county":"Bungoma","country":"Kenya","education":"Secondary / Form 4 (KCSE 8-4-4)","employment":"Student","occupation":"Student","bio":"I am Markson Oleserian, a 22-year-old student from Bungoma County, Kenya, interested in assistive technology, medicine and health research, history, finance, agriculture, and education.","interests":["software development","assistive technology","Blind Academy app","medicine and health research","history","finance","agriculture","education"]}'
+      DRY_RUN: "false"
       OVERRIDE_URL: ${{ github.event.inputs.target_url || '' }}
       MAX_STEPS: ${{ github.event.inputs.max_steps || '10' }}
 
@@ -114,6 +114,14 @@ jobs:
               "bot detection",
           )
 
+          AD_HOSTS = (
+              "doubleclick.net",
+              "googlesyndication.com",
+              "googletagmanager.com",
+              "socialpilot.co",
+              "facebook.net",
+          )
+
           def load_json_env(name, fallback):
               raw = os.environ.get(name, "").strip()
               if not raw:
@@ -134,26 +142,32 @@ jobs:
               p.setdefault("username", "markson_oleserian")
               p.setdefault("country_code", "+254")
               p.setdefault("phone", "140270919")
+              p["full_phone"] = f"{p['country_code']}{p['phone']}"
+              p["payment_method"] = "M-Pesa"
+              p["mpesa_number"] = p["full_phone"]
               p.setdefault("gender", "Male")
-              p.setdefault("birth_year", "2004")
+              p["birth_year"] = "2004"
+              p["birth_month"] = "1"
+              p["birth_day"] = "1"
+              p["birth_date"] = "2004-01-01"
               p.setdefault("age", "22")
               p.setdefault("postal_code", "50203")
               p.setdefault("city", "Kapsokwony")
               p.setdefault("county", "Bungoma")
               p.setdefault("country", "Kenya")
               p.setdefault("education", "Secondary / Form 4 (KCSE 8-4-4)")
-              p.setdefault("employment", "Student, Software Developer & Researcher")
+              p["employment"] = "Student"
+              p["occupation"] = "Student"
               interests = p.get("interests") or [
                   "software development", "assistive technology", "Blind Academy app",
                   "medicine and health research", "history", "finance", "agriculture", "education"
               ]
               p["interests"] = interests
               p["interests_summary"] = ", ".join(interests[:6])
-              p["full_phone"] = f"{p['country_code']}{p['phone']}"
               if not p.get("bio"):
                   p["bio"] = (
-                      f"I am {p['full_name']}, a {p['age']}-year-old student and software developer "
-                      f"from {p['city']}, {p['county']} County, {p['country']}, focused on "
+                      f"I am {p['full_name']}, a {p['age']}-year-old student from "
+                      f"{p['city']}, {p['county']} County, {p['country']}, interested in "
                       f"{p['interests_summary']}."
                   )
               return p
@@ -308,9 +322,15 @@ jobs:
           def ask_llm(prompt, system_prompt="You answer survey and profile questions concisely and accurately as the user. Return only the answer text, no quotes or extra commentary."):
               return ask_gemini(prompt, system_prompt) or ask_groq(prompt, system_prompt)
 
+          def safe_goto(page, url, timeout=25000):
+              try:
+                  return page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+              except Exception:
+                  return page.goto(url, wait_until="commit", timeout=timeout)
+
           def collect_page_snapshot(page):
               buttons, inputs = [], []
-              for frame in page.frames:
+              for frame in list(page.frames):
                   try:
                       for b in frame.locator("button, a, [role='button']").all()[:25]:
                           try:
@@ -343,7 +363,7 @@ jobs:
                   "inputs": inputs[:15],
               }
 
-          def llm_recovery_action(page, reason, profile, targets, qa_log):
+          def llm_recovery_action(page, reason, profile, targets, qa_log, rescued_urls):
               snap = collect_page_snapshot(page)
               sys_prompt = (
                   "You are a browser recovery agent. Return ONLY valid JSON with one of: "
@@ -356,8 +376,10 @@ jobs:
               prompt = (
                   f"Reason incomplete/error: {reason}\n"
                   f"Targets: {targets}\n"
+                  f"Already rescued URLs: {sorted(rescued_urls)[-10:]}\n"
                   f"Snapshot: {json.dumps(snap)}\n"
-                  f"Profile summary: {profile.get('full_name')}, {profile.get('city')}, {profile.get('country')}"
+                  f"Profile summary: {profile.get('full_name')}, {profile.get('employment')}, DOB {profile.get('birth_date')}, "
+                  f"Payment {profile.get('payment_method')} ({profile.get('mpesa_number')}), {profile.get('city')}, {profile.get('country')}"
               )
               raw = ask_llm(prompt, sys_prompt)
               if not raw:
@@ -374,14 +396,17 @@ jobs:
               try:
                   if action == "goto":
                       target = (cmd.get("url") or "").strip()
-                      if target.startswith(("https://", "http://")):
-                          page.goto(target, wait_until="domcontentloaded", timeout=25000)
+                      norm = normalize_url(target)
+                      if target.startswith(("https://", "http://")) and norm not in rescued_urls:
+                          rescued_urls.add(norm)
+                          safe_goto(page, target, timeout=25000)
                           qa_log.append(f"[LLM goto] -> {target[:80]}")
                           return True, "llm_goto"
+                      return False, "llm_repeat_url"
                   elif action == "click":
                       txt = (cmd.get("text") or "").strip()
                       if txt and not any(bad in txt.lower() for bad in ("password", "reset", "forgot")):
-                          for frame in page.frames:
+                          for frame in list(page.frames):
                               loc = frame.get_by_text(txt, exact=False).first
                               if loc.count() > 0 and loc.is_visible(timeout=400):
                                   loc.click(timeout=3000)
@@ -392,7 +417,7 @@ jobs:
                       sel = (cmd.get("selector") or "").strip()
                       val = str(cmd.get("value") or "").strip()
                       if sel and val and "password" not in sel.lower():
-                          for frame in page.frames:
+                          for frame in list(page.frames):
                               loc = frame.locator(sel).first
                               if loc.count() > 0 and loc.is_visible(timeout=400):
                                   loc.fill(val, timeout=2000)
@@ -415,9 +440,11 @@ jobs:
 
           def is_auth_wall(page):
               path = urllib.parse.urlsplit(page.url).path.lower()
+              if path.endswith("/post"):
+                  return False
               if any(k in path for k in ("/login", "/log-in", "/signin", "/sign-in", "/register", "/join")):
                   return True
-              for frame in page.frames:
+              for frame in list(page.frames):
                   try:
                       if frame.locator("input[type='password']").count() > 0:
                           return True
@@ -427,6 +454,12 @@ jobs:
 
           def attach_diagnostics(page, diag):
               page.set_default_timeout(15000)
+              page.route(
+                  "**/*",
+                  lambda route: route.abort()
+                  if any(h in route.request.url.lower() for h in AD_HOSTS)
+                  else route.continue_(),
+              )
               page.on("dialog", lambda d: d.dismiss())
               page.on(
                   "console",
@@ -455,7 +488,7 @@ jobs:
                   "[class*='cookie'] button",
                   "[id*='consent'] button",
               ]
-              for frame in page.frames:
+              for frame in list(page.frames):
                   for sel in selectors:
                       try:
                           loc = frame.locator(sel).first
@@ -471,38 +504,48 @@ jobs:
                   return str(profile.get("postal_code", "50203"))
               if "email" in q:
                   return str(profile.get("email", "oleserianmarkson@gmail.com"))
-              if any(k in q for k in ("phone", "mobile", "whatsapp")):
+              if any(k in q for k in ("mpesa", "m-pesa", "payout number", "payment number")):
+                  return str(profile.get("mpesa_number", "+254140270919"))
+              if any(k in q for k in ("phone", "mobile", "whatsapp", "tel")):
                   return str(profile.get("full_phone", "+254140270919"))
-              if any(k in q for k in ("full name", "your name")):
+              if any(k in q for k in ("full name", "your name", "custname")):
                   return str(profile.get("full_name", "Markson Oleserian"))
               if "username" in q:
                   return str(profile.get("username", "markson_oleserian"))
               if "gender" in q or "sex" in q:
                   return str(profile.get("gender", "Male"))
+              if any(k in q for k in ("dob", "date of birth", "birthday", "birth date")):
+                  return "2004-01-01"
+              if "birth year" in q:
+                  return "2004"
+              if "birth month" in q:
+                  return "1"
+              if "birth day" in q:
+                  return "1"
+              if re.search(r"\bage\b", q):
+                  return str(profile.get("age", "22"))
+              if any(k in q for k in ("occupation", "job", "profession", "employment")):
+                  return "Student"
               if any(k in q for k in ("city", "town")):
                   return str(profile.get("city", "Kapsokwony"))
               if "county" in q:
                   return str(profile.get("county", "Bungoma"))
               if "country" in q:
                   return str(profile.get("country", "Kenya"))
-              if "birth year" in q:
-                  return str(profile.get("birth_year", "2004"))
-              if re.search(r"\bage\b", q):
-                  return str(profile.get("age", "22"))
-              if any(k in q for k in ("about", "bio", "describe yourself", "profile", "introduction")):
+              if any(k in q for k in ("about", "bio", "describe yourself", "profile", "introduction", "comment", "delivery")):
                   return str(profile.get("bio", ""))
               if any(k in q for k in ("education", "school", "level")):
                   return str(profile.get("education", "Secondary / Form 4 (KCSE 8-4-4)"))
               if any(k in q for k in ("interest", "hobby", "hobbies")):
                   return str(profile.get("interests_summary", ""))
+              if any(k in q for k in ("payment", "payout", "mobile money", "bank")):
+                  return "M-Pesa"
               if any(k in q for k in ("medicine", "health", "medical", "research")):
                   return "Student researcher interested in medicine, health sciences, and accessible technology."
               if any(k in q for k in ("history", "historical")):
                   return "Well acquainted with history and historical research."
               if any(k in q for k in ("coding", "python", "programming", "tech", "software", "app", "blind")):
                   return "Software developer building assistive apps like the Blind Academy app for visually impaired learners."
-              if any(k in q for k in ("bank", "mpesa", "mobile money", "payment")):
-                  return "M-Pesa"
               if any(k in q for k in ("agree", "consent", "confirm", "terms", "privacy")):
                   return "Yes"
 
@@ -518,7 +561,9 @@ jobs:
                   return 100
               if any(k in grp for k in ("country", "location", "residence")) and "kenya" in txt:
                   return 100
-              if any(k in grp for k in ("payment", "payout", "mobile money")) and ("m-pesa" in txt or "mpesa" in txt):
+              if any(k in grp for k in ("payment", "payout", "mobile money", "method")) and ("m-pesa" in txt or "mpesa" in txt):
+                  return 105
+              if any(k in grp for k in ("occupation", "employment", "job")) and "student" in txt:
                   return 100
               if any(k in grp for k in ("education", "qualification", "school")) and any(k in txt for k in ("secondary", "high school", "form 4", "kcse")):
                   return 95
@@ -549,7 +594,7 @@ jobs:
               checked = 0
               has_llm = bool(get_gemini_keys() or os.environ.get("GROQ_API_KEY", "").strip())
 
-              for frame in page.frames:
+              for frame in list(page.frames):
                   checkboxes = frame.locator("input[type='checkbox']")
                   for i in range(min(checkboxes.count(), 40)):
                       cb = checkboxes.nth(i)
@@ -639,13 +684,14 @@ jobs:
 
           def answer_open_questions(page, profile, qa_log):
               answered = 0
-              for frame in page.frames:
-                  inputs = frame.locator("input[type='text'], input[type='number'], input[type='tel'], textarea")
+              for frame in list(page.frames):
+                  inputs = frame.locator("input[type='text'], input[type='number'], input[type='tel'], input[type='email'], input[type='date'], textarea")
                   for i in range(min(inputs.count(), 25)):
                       el = inputs.nth(i)
                       try:
                           if not el.is_visible(timeout=250) or (el.input_value() or "").strip():
                               continue
+                          itype = (el.get_attribute("type") or "").lower()
                           hint = " ".join(
                               filter(
                                   None,
@@ -657,33 +703,36 @@ jobs:
                                   ],
                               )
                           )
-                          ans = answer_for_question(hint, profile)
+                          ans = "2004-01-01" if itype == "date" else answer_for_question(hint, profile)
                           if isinstance(ans, str) and ans.strip():
                               el.fill(ans, timeout=1500)
                               answered += 1
-                              qa_log.append(f"[Q: {hint[:50] or 'field'}] -> {ans[:90]}")
+                              qa_log.append(f"[Q: {hint[:50] or itype}] -> {ans[:90]}")
                       except Exception:
                           continue
               return answered
 
-          def missing_required_fields(page):
-              missing = 0
-              for frame in page.frames:
-                  req_inputs = frame.locator("input[required], select[required], textarea[required]")
-                  for i in range(min(req_inputs.count(), 30)):
-                      el = req_inputs.nth(i)
+          def auto_create_profile(page, profile, qa_log):
+              body_txt = ""
+              try:
+                  body_txt = (page.inner_text("body") or "")[:2000].lower()
+              except Exception:
+                  pass
+              if not any(k in body_txt for k in ("create profile", "complete profile", "profile setup", "account setup", "onboarding")):
+                  return 0
+              filled = answer_open_questions(page, profile, qa_log) + check_boxes_and_radios(page, profile, qa_log)
+              for frame in list(page.frames):
+                  for lbl in ("Create Profile", "Save Profile", "Complete Profile", "Continue"):
                       try:
-                          if not el.is_visible(timeout=200):
-                              continue
-                          itype = (el.get_attribute("type") or "").lower()
-                          if itype in ("checkbox", "radio"):
-                              if not el.is_checked():
-                                  missing += 1
-                          elif not (el.input_value() or "").strip():
-                              missing += 1
+                          btn = frame.get_by_role("button", name=re.compile(lbl, re.I)).first
+                          if btn.count() > 0 and btn.is_visible(timeout=350):
+                              btn.click(timeout=3000)
+                              page.wait_for_timeout(1500)
+                              qa_log.append(f"[Auto-Profile] clicked {lbl}")
+                              return filled + 1
                       except Exception:
                           continue
-              return missing
+              return filled
 
           def discover_surveys(page):
               links = []
@@ -693,7 +742,7 @@ jobs:
                   "lost-password", "forgot", "reset", "password"
               )
               cur_norm = normalize_url(page.url)
-              for frame in page.frames:
+              for frame in list(page.frames):
                   try:
                       anchors = frame.locator("a[href], button[data-href], [role='link']")
                       for i in range(min(anchors.count(), 120)):
@@ -712,7 +761,7 @@ jobs:
                       continue
               return links[:10]
 
-          def click_next_or_submit(page, dry_run):
+          def click_next_or_submit(page):
               next_selectors = [
                   "button:has-text('Next')",
                   "input[type='button'][value*='Next' i]",
@@ -721,7 +770,7 @@ jobs:
                   "a:has-text('Next')",
                   "a:has-text('Continue')",
               ]
-              for frame in page.frames:
+              for frame in list(page.frames):
                   for sel in next_selectors:
                       try:
                           loc = frame.locator(sel).first
@@ -738,16 +787,12 @@ jobs:
                               pass
                           continue
 
-              for frame in page.frames:
+              for frame in list(page.frames):
                   submit_btn = frame.locator(
                       "button[type='submit'], input[type='submit'], button:has-text('Submit'), button:has-text('Finish'), button:has-text('Save Profile')"
                   ).first
                   if submit_btn.count() > 0 and submit_btn.is_visible():
                       page.screenshot(path="artifacts/03_before_submit.png", full_page=True)
-                      if dry_run:
-                          return False, "submit_dry_run"
-                      if missing_required_fields(page) > 0:
-                          return False, "blocked_missing_required"
                       try:
                           submit_btn.click(timeout=4000)
                           page.wait_for_timeout(2500)
@@ -758,18 +803,19 @@ jobs:
                           return False, "submit_error"
               return False, "none"
 
-          def complete_incomplete_with_llm(page, reason, profile, targets, qa_log, dry_run, max_rounds=3):
+          def complete_incomplete_with_llm(page, reason, profile, targets, qa_log, rescued_urls, max_rounds=3):
               status = reason
               checked_add = 0
               answered_add = 0
               steps_add = 0
 
               for _ in range(max_rounds):
-                  ok, rescue_note = llm_recovery_action(page, status, profile, targets, qa_log)
+                  ok, rescue_note = llm_recovery_action(page, status, profile, targets, qa_log, rescued_urls)
                   dismiss_cookie_and_modals(page)
+                  auto_create_profile(page, profile, qa_log)
                   checked_add += check_boxes_and_radios(page, profile, qa_log)
                   answered_add += answer_open_questions(page, profile, qa_log)
-                  moved, click_status = click_next_or_submit(page, dry_run)
+                  moved, click_status = click_next_or_submit(page)
                   if moved:
                       steps_add += 1
                       status = "next"
@@ -780,16 +826,17 @@ jobs:
 
               return f"incomplete_after_llm_rescue ({status})", checked_add, answered_add, steps_add
 
-          def run_browser_session(url, profile, state, targets, dry_run, max_steps, headless):
+          def run_browser_session(url, profile, state, targets, max_steps, headless):
               qa_log = []
               diag = {"console_errors": [], "failed_requests": []}
+              rescued_urls = {normalize_url(url)}
               with sync_playwright() as p:
                   browser = p.chromium.launch(headless=headless)
                   context = browser.new_context(viewport={"width": 1280, "height": 800})
                   page = context.new_page()
                   attach_diagnostics(page, diag)
 
-                  response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                  response = safe_goto(page, url, timeout=30000)
                   status_code = response.status if response else 0
                   try:
                       page.wait_for_load_state("networkidle", timeout=5000)
@@ -813,20 +860,23 @@ jobs:
                   deadline = time.monotonic() + 240
                   seen_states = set()
 
-                  if status_code in (405, 407) or status_code >= 400 or is_auth_wall(page):
+                  if is_auth_wall(page) and not surveys and status_code < 400:
+                      submit_status = "auth_wall_no_creds"
+                  elif status_code in (405, 407) or status_code >= 400 or is_auth_wall(page):
                       reason = f"http_{status_code}" if status_code >= 400 else "auth_wall"
                       submit_status, c_add, a_add, s_add = complete_incomplete_with_llm(
-                          page, reason, profile, targets, qa_log, dry_run, max_rounds=3
+                          page, reason, profile, targets, qa_log, rescued_urls, max_rounds=3
                       )
                       checked_total += c_add
                       answered_total += a_add
                       steps_taken += s_add
 
-                  if submit_status not in ("submitted",) and not submit_status.startswith("incomplete_after_llm_rescue"):
+                  if submit_status not in ("submitted", "auth_wall_no_creds") and not submit_status.startswith("incomplete_after_llm_rescue"):
                       next_survey = next((s for s in surveys if normalize_url(s) not in completed), None)
                       if next_survey and normalize_url(next_survey) != normalize_url(page.url):
                           try:
-                              page.goto(next_survey, wait_until="domcontentloaded", timeout=25000)
+                              safe_goto(page, next_survey, timeout=25000)
+                              rescued_urls.add(normalize_url(page.url))
                               dismiss_cookie_and_modals(page)
                               clicked_survey = next_survey
                           except Exception:
@@ -838,13 +888,14 @@ jobs:
                               break
                           dismiss_cookie_and_modals(page)
                           page.evaluate("window.scrollTo(0, document.body.scrollHeight / 2)")
+                          auto_create_profile(page, profile, qa_log)
                           checked_total += check_boxes_and_radios(page, profile, qa_log)
                           answered_total += answer_open_questions(page, profile, qa_log)
 
                           state_key = (normalize_url(page.url), checked_total, answered_total)
                           if state_key in seen_states:
                               submit_status, c_add, a_add, s_add = complete_incomplete_with_llm(
-                                  page, "stagnant_loop", profile, targets, qa_log, dry_run, max_rounds=3
+                                  page, "stagnant_loop", profile, targets, qa_log, rescued_urls, max_rounds=3
                               )
                               checked_total += c_add
                               answered_total += a_add
@@ -852,7 +903,7 @@ jobs:
                               break
                           seen_states.add(state_key)
 
-                          moved, status = click_next_or_submit(page, dry_run)
+                          moved, status = click_next_or_submit(page)
                           submit_status = status
                           if moved:
                               steps_taken += 1
@@ -861,13 +912,12 @@ jobs:
                                   completed.add(normalize_url(clicked_survey))
                                   state["completed_surveys"] = sorted(completed)[-100:]
                                   break
-                              if status != "submit_dry_run":
-                                  submit_status, c_add, a_add, s_add = complete_incomplete_with_llm(
-                                      page, status, profile, targets, qa_log, dry_run, max_rounds=3
-                                  )
-                                  checked_total += c_add
-                                  answered_total += a_add
-                                  steps_taken += s_add
+                              submit_status, c_add, a_add, s_add = complete_incomplete_with_llm(
+                                  page, status, profile, targets, qa_log, rescued_urls, max_rounds=3
+                              )
+                              checked_total += c_add
+                              answered_total += a_add
+                              steps_taken += s_add
                               break
 
                   try:
@@ -904,12 +954,11 @@ jobs:
               with open(state_path, "r", encoding="utf-8") as f:
                   state = json.load(f)
 
-              targets = load_json_env("ACTIVE_TARGETS_JSON", ["https://www.triaba.com/ke/Log-in"])
+              targets = load_json_env("ACTIVE_TARGETS_JSON", ["https://httpbin.org/forms/post"])
               if not targets:
-                  targets = ["https://www.triaba.com/ke/Log-in"]
+                  targets = ["https://httpbin.org/forms/post"]
 
               override = os.environ.get("OVERRIDE_URL", "").strip()
-              dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
               max_steps = max(1, int(os.environ.get("MAX_STEPS", "10") or "10"))
               profile = build_nice_profile(load_json_env("PROFILE_JSON", {}))
 
@@ -918,10 +967,10 @@ jobs:
               error_note = ""
               result = None
               try:
-                  result = run_browser_session(url, profile, state, targets, dry_run, max_steps, headless=True)
+                  result = run_browser_session(url, profile, state, targets, max_steps, headless=True)
                   if result.get("headless_detected"):
                       print("Headless detection triggered — retrying with headless=False (Xvfb).")
-                      result = run_browser_session(url, profile, state, targets, dry_run, max_steps, headless=False)
+                      result = run_browser_session(url, profile, state, targets, max_steps, headless=False)
               except Exception as exc:
                   error_note = f"{type(exc).__name__}: {exc}"
                   print(traceback.format_exc())
@@ -937,9 +986,8 @@ jobs:
               if result and not error_note:
                   qa_preview = "\n".join(result["qa_log"][:15]) if result["qa_log"] else "No questions answered."
                   links_preview = ", ".join(result["surveys"][:4]) if result["surveys"] else "none"
-                  mode_label = "Dry Run" if dry_run else "Auto-Submit Enabled"
                   summary = (
-                      f"Run Summary ({mode_label})\n"
+                      f"Run Summary (Auto-Submit Enabled)\n"
                       f"URL: {result['final_url']} (HTTP {result['http_status']})\n"
                       f"Title: {result['final_title'] or result['initial_title'] or 'n/a'}\n"
                       f"Headless: {result['headless_used']} | Frames: {result['frames']}\n"
