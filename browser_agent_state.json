@@ -1,5 +1,5 @@
 {
-  "index": 1,
+  "index": 0,
   "runs": [
     {
       "timestamp": "2026-12-28T15:52:33.303292+00:00",
@@ -355,7 +355,7 @@
   "registered_domains": [
     "triaba.com"
   ],
-  "last_run": "2026-12-30T14:23:26.464667+00:00",
-  "last_status": "incomplete_after_llm_rescue (blocked_missing_required)",
-  "last_url": "https://www.triaba.com/ke/Log-in"
+  "last_run": "2026-12-30T14:55:51.576456+00:00",
+  "last_status": "incomplete_after_llm_rescue (none)",
+  "last_url": "https://httpbin.org/post"
 }
