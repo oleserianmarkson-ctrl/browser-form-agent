@@ -69,7 +69,9 @@ jobs:
           default_state = {
               "index": 0,
               "completed_surveys": [],
-              "last_run": None
+              "last_run": None,
+              "last_status": None,
+              "last_url": None
           }
           if not os.path.exists(path):
               with open(path, "w", encoding="utf-8") as f:
@@ -79,6 +81,8 @@ jobs:
                   data = json.load(f)
               data.setdefault("index", 0)
               data.setdefault("completed_surveys", [])
+              data.setdefault("last_status", None)
+              data.setdefault("last_url", None)
               with open(path, "w", encoding="utf-8") as f:
                   json.dump(data, f, indent=2)
           EOF
@@ -91,6 +95,7 @@ jobs:
           import os
           import re
           import subprocess
+          import time
           import traceback
           import urllib.error
           import urllib.parse
@@ -117,6 +122,10 @@ jobs:
                   return json.loads(raw)
               except Exception:
                   return fallback
+
+          def normalize_url(url):
+              parts = urllib.parse.urlsplit(url or "")
+              return urllib.parse.urlunsplit((parts.scheme, parts.netloc.lower(), parts.path.rstrip("/"), "", ""))
 
           def build_nice_profile(raw_profile):
               p = dict(raw_profile or {})
@@ -229,8 +238,8 @@ jobs:
               models = list(dict.fromkeys([primary_model, "gemini-3.5-flash-lite", "gemini-2.5-flash"]))
               payload = {
                   "system_instruction": {"parts": [{"text": system_prompt}]},
-                  "contents": [{"parts": [{"text": prompt[:2500]}]}],
-                  "generationConfig": {"temperature": 0.2, "maxOutputTokens": 140},
+                  "contents": [{"parts": [{"text": prompt[:3500]}]}],
+                  "generationConfig": {"temperature": 0.2, "maxOutputTokens": 220},
               }
               data = json.dumps(payload).encode("utf-8")
 
@@ -275,10 +284,10 @@ jobs:
                   "model": model,
                   "messages": [
                       {"role": "system", "content": system_prompt},
-                      {"role": "user", "content": prompt[:2500]},
+                      {"role": "user", "content": prompt[:3500]},
                   ],
                   "temperature": 0.2,
-                  "max_tokens": 140,
+                  "max_tokens": 220,
               }
               try:
                   req = urllib.request.Request(
@@ -297,10 +306,98 @@ jobs:
                   return None
 
           def ask_llm(prompt, system_prompt="You answer survey and profile questions concisely and accurately as the user. Return only the answer text, no quotes or extra commentary."):
-              ans = ask_gemini(prompt, system_prompt)
-              if ans:
-                  return ans
-              return ask_groq(prompt, system_prompt)
+              return ask_gemini(prompt, system_prompt) or ask_groq(prompt, system_prompt)
+
+          def collect_page_snapshot(page):
+              buttons, links, inputs = [], [], []
+              for frame in page.frames:
+                  try:
+                      for b in frame.locator("button, a, [role='button']").all()[:25]:
+                          try:
+                              if b.is_visible(timeout=200):
+                                  txt = (b.inner_text(timeout=200) or "").strip()
+                                  href = (b.get_attribute("href") or "").strip()
+                                  if txt or href:
+                                      buttons.append(f"{txt[:40]} -> {href[:80]}")
+                          except Exception:
+                              continue
+                      for inp in frame.locator("input, textarea, select").all()[:20]:
+                          try:
+                              if inp.is_visible(timeout=200):
+                                  name = inp.get_attribute("name") or inp.get_attribute("placeholder") or inp.get_attribute("type") or "field"
+                                  inputs.append(str(name)[:40])
+                          except Exception:
+                              continue
+                  except Exception:
+                      continue
+              return {
+                  "url": page.url,
+                  "title": (page.title() or "")[:100],
+                  "frames": len(page.frames),
+                  "controls": buttons[:20],
+                  "inputs": inputs[:15],
+              }
+
+          def llm_recovery_action(page, reason, profile, targets, qa_log):
+              snap = collect_page_snapshot(page)
+              sys_prompt = (
+                  "You are a browser recovery agent. Return ONLY valid JSON with one of: "
+                  '{"action":"goto","url":"https://..."} , '
+                  '{"action":"click","text":"button or link label"} , '
+                  '{"action":"fill","selector":"input[name=...]","value":"..."} , or '
+                  '{"action":"skip","reason":"..."}. '
+                  "Never invent credentials or passwords."
+              )
+              prompt = (
+                  f"Reason stuck/error: {reason}\n"
+                  f"Targets: {targets}\n"
+                  f"Snapshot: {json.dumps(snap)}\n"
+                  f"Profile summary: {profile.get('full_name')}, {profile.get('city')}, {profile.get('country')}"
+              )
+              raw = ask_llm(prompt, sys_prompt)
+              if not raw:
+                  return False, "llm_recovery_unavailable"
+              match = re.search(r"\{.*\}", raw, re.DOTALL)
+              if not match:
+                  return False, "llm_recovery_invalid_json"
+              try:
+                  cmd = json.loads(match.group(0))
+              except Exception:
+                  return False, "llm_recovery_parse_error"
+
+              action = (cmd.get("action") or "").lower()
+              try:
+                  if action == "goto":
+                      target = (cmd.get("url") or "").strip()
+                      if target.startswith(("https://", "http://")):
+                          page.goto(target, wait_until="domcontentloaded", timeout=25000)
+                          qa_log.append(f"[LLM Rescue goto] -> {target[:80]}")
+                          return True, "llm_goto"
+                  elif action == "click":
+                      txt = (cmd.get("text") or "").strip()
+                      if txt:
+                          for frame in page.frames:
+                              loc = frame.get_by_text(txt, exact=False).first
+                              if loc.count() > 0 and loc.is_visible(timeout=400):
+                                  loc.click(timeout=3000)
+                                  page.wait_for_timeout(1500)
+                                  qa_log.append(f"[LLM Rescue click] -> {txt[:80]}")
+                                  return True, "llm_click"
+                  elif action == "fill":
+                      sel = (cmd.get("selector") or "").strip()
+                      val = str(cmd.get("value") or "").strip()
+                      if sel and val and "password" not in sel.lower():
+                          for frame in page.frames:
+                              loc = frame.locator(sel).first
+                              if loc.count() > 0 and loc.is_visible(timeout=400):
+                                  loc.fill(val, timeout=2000)
+                                  qa_log.append(f"[LLM Rescue fill] -> {sel[:40]}")
+                                  return True, "llm_fill"
+                  elif action == "skip":
+                      return False, f"llm_skip:{(cmd.get('reason') or 'blocked')[:40]}"
+              except Exception as e:
+                  print(f"LLM recovery action failed: {e}")
+              return False, "llm_recovery_failed"
 
           def is_headless_detected(page):
               try:
@@ -310,6 +407,34 @@ jobs:
                   return any(marker in combined for marker in HEADLESS_BLOCK_MARKERS)
               except Exception:
                   return False
+
+          def is_auth_wall(page):
+              path = urllib.parse.urlsplit(page.url).path.lower()
+              if any(k in path for k in ("/login", "/log-in", "/signin", "/sign-in", "/register", "/join")):
+                  return True
+              for frame in page.frames:
+                  try:
+                      if frame.locator("input[type='password']").count() > 0:
+                          return True
+                  except Exception:
+                      continue
+              return False
+
+          def attach_diagnostics(page, diag):
+              page.set_default_timeout(15000)
+              page.on("dialog", lambda d: d.dismiss())
+              page.on(
+                  "console",
+                  lambda m: diag["console_errors"].append(m.text[:160])
+                  if m.type == "error" and len(diag["console_errors"]) < 10
+                  else None,
+              )
+              page.on(
+                  "requestfailed",
+                  lambda r: diag["failed_requests"].append(f"{r.url[:90]} ({r.failure or 'err'})")
+                  if len(diag["failed_requests"]) < 10
+                  else None,
+              )
 
           def dismiss_cookie_and_modals(page):
               selectors = [
@@ -325,14 +450,15 @@ jobs:
                   "[class*='cookie'] button",
                   "[id*='consent'] button",
               ]
-              for sel in selectors:
-                  try:
-                      loc = page.locator(sel).first
-                      if loc.is_visible(timeout=350):
-                          loc.click(timeout=1200)
-                          page.wait_for_timeout(250)
-                  except Exception:
-                      continue
+              for frame in page.frames:
+                  for sel in selectors:
+                      try:
+                          loc = frame.locator(sel).first
+                          if loc.is_visible(timeout=300):
+                              loc.click(timeout=1200)
+                              page.wait_for_timeout(200)
+                      except Exception:
+                          continue
 
           def answer_for_question(text, profile):
               q = (text or "").lower()
@@ -378,9 +504,7 @@ jobs:
               llm_ans = ask_llm(
                   f"User profile: {json.dumps(profile)}\n\nSurvey/form question: {text}\n\nProvide a short, direct, realistic answer."
               )
-              if llm_ans:
-                  return llm_ans
-              return "Yes"
+              return llm_ans or "Yes"
 
           def score_radio_option(label_text, group_text):
               txt = (label_text or "").strip().lower()
@@ -402,11 +526,11 @@ jobs:
                   return 40
               return 10
 
-          def get_radio_label(page, radio):
+          def get_radio_label(frame, radio):
               try:
                   rid = radio.get_attribute("id")
                   if rid:
-                      lbl = page.locator(f"label[for='{rid}']").first
+                      lbl = frame.locator(f"label[for='{rid}']").first
                       if lbl.count() > 0:
                           return (lbl.inner_text(timeout=300) or "").strip()
               except Exception:
@@ -420,162 +544,167 @@ jobs:
               checked = 0
               has_llm = bool(get_gemini_keys() or os.environ.get("GROQ_API_KEY", "").strip())
 
-              checkboxes = page.locator("input[type='checkbox']")
-              for i in range(min(checkboxes.count(), 50)):
-                  cb = checkboxes.nth(i)
-                  try:
-                      if not cb.is_visible(timeout=300):
-                          continue
-                      label_txt = get_radio_label(page, cb)
-                      if any(bad in label_txt.lower() for bad in ("newsletter", "marketing", "promotional", "unsubscribe", "spam")):
-                          continue
-                      if not cb.is_checked():
-                          cb.check(force=True, timeout=1500)
-                          checked += 1
-                          qa_log.append(f"[Check] {label_txt[:80]}")
-                  except Exception:
-                      continue
-
-              radios = page.locator("input[type='radio']")
-              groups = {}
-              for i in range(min(radios.count(), 80)):
-                  r = radios.nth(i)
-                  try:
-                      if not r.is_visible(timeout=300):
-                          continue
-                      name = r.get_attribute("name") or f"group_{i}"
-                      groups.setdefault(name, []).append(r)
-                  except Exception:
-                      continue
-
-              for name, opts in groups.items():
-                  try:
-                      if any(o.is_checked() for o in opts):
-                          continue
-                      labels = [get_radio_label(page, o) for o in opts]
-                      best_idx = None
-                      best_score = -999
-                      for idx, lbl in enumerate(labels):
-                          sc = score_radio_option(lbl, name)
-                          if sc > best_score:
-                              best_score = sc
-                              best_idx = idx
-                      if best_score < 80 and has_llm and labels:
-                          pick = ask_llm(
-                              f"Profile: {json.dumps(profile)}\nGroup: {name}\nOptions: {labels}\nReply with ONLY the exact option number (0 to {len(labels)-1})."
-                          )
-                          if pick and pick.strip().isdigit():
-                              pidx = int(pick.strip())
-                              if 0 <= pidx < len(opts):
-                                  best_idx = pidx
-                      if best_idx is not None:
-                          opts[best_idx].check(force=True, timeout=1500)
-                          checked += 1
-                          qa_log.append(f"[Radio {name[:30]}] -> {labels[best_idx][:80]}")
-                  except Exception:
-                      continue
-
-              selects = page.locator("select")
-              for i in range(min(selects.count(), 25)):
-                  s = selects.nth(i)
-                  try:
-                      if not s.is_visible(timeout=300) or (s.input_value() or "").strip():
-                          continue
-                      options = s.locator("option")
-                      preferred = []
-                      fallback = None
-                      for j in range(1, min(options.count(), 30)):
-                          opt_val = (options.nth(j).get_attribute("value") or "").strip()
-                          opt_txt = (options.nth(j).inner_text() or "").strip()
-                          if not opt_val or opt_txt.lower() in ("select", "choose", "--", "please select"):
+              for frame in page.frames:
+                  checkboxes = frame.locator("input[type='checkbox']")
+                  for i in range(min(checkboxes.count(), 40)):
+                      cb = checkboxes.nth(i)
+                      try:
+                          if not cb.is_visible(timeout=250):
                               continue
-                          if fallback is None:
-                              fallback = (opt_val, opt_txt)
-                          sc = score_radio_option(opt_txt, s.get_attribute("name") or "")
-                          if sc >= 80:
-                              preferred.append((sc, opt_val, opt_txt))
-                      if preferred:
-                          _, chosen_val, chosen_txt = sorted(preferred, reverse=True)[0]
-                          s.select_option(chosen_val)
-                          checked += 1
-                          qa_log.append(f"[Select] -> {chosen_txt[:80]}")
-                      elif fallback:
-                          s.select_option(fallback[0])
-                          checked += 1
-                          qa_log.append(f"[Select] -> {fallback[1][:80]}")
-                  except Exception:
-                      continue
+                          label_txt = get_radio_label(frame, cb)
+                          if any(bad in label_txt.lower() for bad in ("newsletter", "marketing", "promotional", "unsubscribe", "spam")):
+                              continue
+                          if not cb.is_checked():
+                              cb.check(force=True, timeout=1500)
+                              checked += 1
+                              qa_log.append(f"[Check] {label_txt[:80]}")
+                      except Exception:
+                          continue
 
+                  radios = frame.locator("input[type='radio']")
+                  groups = {}
+                  for i in range(min(radios.count(), 60)):
+                      r = radios.nth(i)
+                      try:
+                          if not r.is_visible(timeout=250):
+                              continue
+                          name = r.get_attribute("name") or f"group_{i}"
+                          groups.setdefault(name, []).append(r)
+                      except Exception:
+                          continue
+
+                  for name, opts in groups.items():
+                      try:
+                          if any(o.is_checked() for o in opts):
+                              continue
+                          labels = [get_radio_label(frame, o) for o in opts]
+                          best_idx = None
+                          best_score = -999
+                          for idx, lbl in enumerate(labels):
+                              sc = score_radio_option(lbl, name)
+                              if sc > best_score:
+                                  best_score = sc
+                                  best_idx = idx
+                          if best_score < 80 and has_llm and labels:
+                              pick = ask_llm(
+                                  f"Profile: {json.dumps(profile)}\nGroup: {name}\nOptions: {labels}\nReply with ONLY the exact option number (0 to {len(labels)-1})."
+                              )
+                              if pick and pick.strip().isdigit():
+                                  pidx = int(pick.strip())
+                                  if 0 <= pidx < len(opts):
+                                      best_idx = pidx
+                          if best_idx is not None:
+                              opts[best_idx].check(force=True, timeout=1500)
+                              checked += 1
+                              qa_log.append(f"[Radio {name[:30]}] -> {labels[best_idx][:80]}")
+                      except Exception:
+                          continue
+
+                  selects = frame.locator("select")
+                  for i in range(min(selects.count(), 20)):
+                      s = selects.nth(i)
+                      try:
+                          if not s.is_visible(timeout=250) or (s.input_value() or "").strip():
+                              continue
+                          options = s.locator("option")
+                          preferred = []
+                          fallback = None
+                          for j in range(1, min(options.count(), 30)):
+                              opt_val = (options.nth(j).get_attribute("value") or "").strip()
+                              opt_txt = (options.nth(j).inner_text() or "").strip()
+                              if not opt_val or opt_txt.lower() in ("select", "choose", "--", "please select"):
+                                  continue
+                              if fallback is None:
+                                  fallback = (opt_val, opt_txt)
+                              sc = score_radio_option(opt_txt, s.get_attribute("name") or "")
+                              if sc >= 80:
+                                  preferred.append((sc, opt_val, opt_txt))
+                          if preferred:
+                              _, chosen_val, chosen_txt = sorted(preferred, reverse=True)[0]
+                              s.select_option(chosen_val)
+                              checked += 1
+                              qa_log.append(f"[Select] -> {chosen_txt[:80]}")
+                          elif fallback:
+                              s.select_option(fallback[0])
+                              checked += 1
+                              qa_log.append(f"[Select] -> {fallback[1][:80]}")
+                      except Exception:
+                          continue
               return checked
 
           def answer_open_questions(page, profile, qa_log):
               answered = 0
-              inputs = page.locator("input[type='text'], input[type='number'], input[type='tel'], textarea")
-              for i in range(min(inputs.count(), 30)):
-                  el = inputs.nth(i)
-                  try:
-                      if not el.is_visible(timeout=300) or (el.input_value() or "").strip():
-                          continue
-                      hint = " ".join(
-                          filter(
-                              None,
-                              [
-                                  el.get_attribute("placeholder") or "",
-                                  el.get_attribute("aria-label") or "",
-                                  el.get_attribute("name") or "",
-                                  el.get_attribute("id") or "",
-                              ],
+              for frame in page.frames:
+                  inputs = frame.locator("input[type='text'], input[type='number'], input[type='tel'], textarea")
+                  for i in range(min(inputs.count(), 25)):
+                      el = inputs.nth(i)
+                      try:
+                          if not el.is_visible(timeout=250) or (el.input_value() or "").strip():
+                              continue
+                          hint = " ".join(
+                              filter(
+                                  None,
+                                  [
+                                      el.get_attribute("placeholder") or "",
+                                      el.get_attribute("aria-label") or "",
+                                      el.get_attribute("name") or "",
+                                      el.get_attribute("id") or "",
+                                  ],
+                              )
                           )
-                      )
-                      ans = answer_for_question(hint, profile)
-                      if isinstance(ans, str) and ans.strip():
-                          el.fill(ans, timeout=1500)
-                          answered += 1
-                          qa_log.append(f"[Q: {hint[:50] or 'field'}] -> {ans[:90]}")
-                  except Exception:
-                      continue
+                          ans = answer_for_question(hint, profile)
+                          if isinstance(ans, str) and ans.strip():
+                              el.fill(ans, timeout=1500)
+                              answered += 1
+                              qa_log.append(f"[Q: {hint[:50] or 'field'}] -> {ans[:90]}")
+                      except Exception:
+                          continue
               return answered
 
           def missing_required_fields(page):
               missing = 0
-              req_inputs = page.locator("input[required], select[required], textarea[required]")
-              for i in range(min(req_inputs.count(), 40)):
-                  el = req_inputs.nth(i)
-                  try:
-                      if not el.is_visible(timeout=250):
+              for frame in page.frames:
+                  req_inputs = frame.locator("input[required], select[required], textarea[required]")
+                  for i in range(min(req_inputs.count(), 30)):
+                      el = req_inputs.nth(i)
+                      try:
+                          if not el.is_visible(timeout=200):
+                              continue
+                          tag = (el.evaluate("e => e.tagName.toLowerCase()") or "")
+                          itype = (el.get_attribute("type") or "").lower()
+                          if itype in ("checkbox", "radio"):
+                              if not el.is_checked():
+                                  missing += 1
+                          elif not (el.input_value() or "").strip():
+                              missing += 1
+                      except Exception:
                           continue
-                      tag = (el.evaluate("e => e.tagName.toLowerCase()") or "")
-                      itype = (el.get_attribute("type") or "").lower()
-                      if itype in ("checkbox", "radio"):
-                          if not el.is_checked():
-                              missing += 1
-                      elif tag == "select":
-                          if not (el.input_value() or "").strip():
-                              missing += 1
-                      else:
-                          if not (el.input_value() or "").strip():
-                              missing += 1
-                  except Exception:
-                      continue
               return missing
 
           def discover_surveys(page):
               links = []
-              try:
-                  anchors = page.locator("a[href], button[data-href], [role='link']")
-                  for i in range(min(anchors.count(), 140)):
-                      el = anchors.nth(i)
-                      href = (el.get_attribute("href") or el.get_attribute("data-href") or "").strip()
-                      txt = (el.inner_text(timeout=200) or "").strip()
-                      combo = (href + " " + txt).lower()
-                      if any(k in combo for k in ("survey", "study", "invite", "panel", "reward", "start", "take")):
-                          if any(skip in combo for skip in ("logout", "sign out", "privacy", "terms", "faq", "join", "register", "contact", "about")):
-                              continue
-                          full = urllib.parse.urljoin(page.url, href) if href else ""
-                          if full and full not in links and full.startswith(("http://", "https://")):
-                              links.append(full)
-              except Exception:
-                  pass
+              skip_words = (
+                  "logout", "sign out", "privacy", "terms", "faq", "join", "register",
+                  "contact", "about", "login", "log-in", "signin", "sign-in"
+              )
+              cur_norm = normalize_url(page.url)
+              for frame in page.frames:
+                  try:
+                      anchors = frame.locator("a[href], button[data-href], [role='link']")
+                      for i in range(min(anchors.count(), 120)):
+                          el = anchors.nth(i)
+                          href = (el.get_attribute("href") or el.get_attribute("data-href") or "").strip()
+                          txt = (el.inner_text(timeout=200) or "").strip()
+                          combo = (href + " " + txt).lower()
+                          if any(k in combo for k in ("survey", "study", "invite", "panel", "reward", "start", "take")):
+                              if any(skip in combo for skip in skip_words):
+                                  continue
+                              full = urllib.parse.urljoin(page.url, href) if href else ""
+                              if full and full.startswith(("http://", "https://")) and normalize_url(full) != cur_norm:
+                                  if full not in links:
+                                      links.append(full)
+                  except Exception:
+                      continue
               return links[:10]
 
           def click_next_or_submit(page, dry_run):
@@ -587,44 +716,60 @@ jobs:
                   "a:has-text('Next')",
                   "a:has-text('Continue')",
               ]
-              for sel in next_selectors:
-                  try:
-                      loc = page.locator(sel).first
-                      if loc.is_visible(timeout=500):
-                          loc.click(timeout=3000)
-                          page.wait_for_timeout(1800)
-                          return True, "next"
-                  except Exception:
-                      continue
+              for frame in page.frames:
+                  for sel in next_selectors:
+                      try:
+                          loc = frame.locator(sel).first
+                          if loc.is_visible(timeout=400):
+                              with page.expect_popup(timeout=1500) as pop_info:
+                                  loc.click(timeout=3000)
+                                  page.wait_for_timeout(1500)
+                                  return True, "next"
+                      except Exception:
+                          try:
+                              if pop_info.value:
+                                  page = pop_info.value
+                          except Exception:
+                              pass
+                          continue
 
-              submit_btn = page.locator(
-                  "button[type='submit'], input[type='submit'], button:has-text('Submit'), button:has-text('Finish'), button:has-text('Save Profile')"
-              ).first
-              if submit_btn.count() > 0 and submit_btn.is_visible():
-                  page.screenshot(path="artifacts/03_before_submit.png", full_page=False)
-                  if dry_run:
-                      return False, "submit_dry_run"
-                  if missing_required_fields(page) > 0:
-                      return False, "blocked_missing_required"
-                  try:
-                      submit_btn.click(timeout=4000)
-                      page.wait_for_timeout(2500)
-                      page.screenshot(path="artifacts/04_after_submit.png", full_page=False)
-                      return False, "submitted"
-                  except Exception as e:
-                      print(f"Submit error: {e}")
-                      return False, "submit_error"
+              for frame in page.frames:
+                  submit_btn = frame.locator(
+                      "button[type='submit'], input[type='submit'], button:has-text('Submit'), button:has-text('Finish'), button:has-text('Save Profile')"
+                  ).first
+                  if submit_btn.count() > 0 and submit_btn.is_visible():
+                      page.screenshot(path="artifacts/03_before_submit.png", full_page=True)
+                      if dry_run:
+                          return False, "submit_dry_run"
+                      if missing_required_fields(page) > 0:
+                          return False, "blocked_missing_required"
+                      try:
+                          submit_btn.click(timeout=4000)
+                          page.wait_for_timeout(2500)
+                          page.screenshot(path="artifacts/04_after_submit.png", full_page=True)
+                          return False, "submitted"
+                      except Exception as e:
+                          print(f"Submit error: {e}")
+                          return False, "submit_error"
               return False, "none"
 
-          def run_browser_session(url, profile, state, dry_run, max_steps, headless):
+          def run_browser_session(url, profile, state, targets, dry_run, max_steps, headless):
               qa_log = []
+              diag = {"console_errors": [], "failed_requests": []}
               with sync_playwright() as p:
                   browser = p.chromium.launch(headless=headless)
                   context = browser.new_context(viewport={"width": 1280, "height": 800})
                   page = context.new_page()
-                  page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                  attach_diagnostics(page, diag)
+
+                  response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                  status_code = response.status if response else 0
+                  try:
+                      page.wait_for_load_state("networkidle", timeout=5000)
+                  except Exception:
+                      pass
                   dismiss_cookie_and_modals(page)
-                  page.screenshot(path="artifacts/01_loaded.png", full_page=False)
+                  page.screenshot(path="artifacts/01_loaded.png", full_page=True)
 
                   if headless and is_headless_detected(page):
                       browser.close()
@@ -632,47 +777,77 @@ jobs:
 
                   page_title = (page.title() or "").strip()
                   surveys = discover_surveys(page)
-                  completed = set(state.get("completed_surveys", []))
+                  completed = set(normalize_url(x) for x in state.get("completed_surveys", []))
                   clicked_survey = None
                   checked_total = 0
                   answered_total = 0
                   steps_taken = 0
                   submit_status = "none"
+                  deadline = time.monotonic() + 240
+                  seen_states = set()
 
-                  next_survey = next((s for s in surveys if s not in completed), None)
-                  if next_survey and next_survey != page.url:
-                      try:
-                          page.goto(next_survey, wait_until="domcontentloaded", timeout=25000)
+                  if status_code in (405, 407) or is_auth_wall(page):
+                      reason = f"http_{status_code}" if status_code in (405, 407) else "auth_wall"
+                      ok, rescue_note = llm_recovery_action(page, reason, profile, targets, qa_log)
+                      submit_status = rescue_note if ok else f"{reason}_skip"
+
+                  if submit_status not in ("auth_wall_skip", "http_405_skip", "http_407_skip"):
+                      next_survey = next((s for s in surveys if normalize_url(s) not in completed), None)
+                      if next_survey and normalize_url(next_survey) != normalize_url(page.url):
+                          try:
+                              page.goto(next_survey, wait_until="domcontentloaded", timeout=25000)
+                              dismiss_cookie_and_modals(page)
+                              clicked_survey = next_survey
+                          except Exception:
+                              pass
+
+                      for _ in range(max_steps):
+                          if time.monotonic() > deadline:
+                              submit_status = "timeout_stop"
+                              break
                           dismiss_cookie_and_modals(page)
-                          clicked_survey = next_survey
-                      except Exception:
-                          pass
+                          page.evaluate("window.scrollTo(0, document.body.scrollHeight / 2)")
+                          checked_total += check_boxes_and_radios(page, profile, qa_log)
+                          answered_total += answer_open_questions(page, profile, qa_log)
 
-                  for _ in range(max_steps):
-                      dismiss_cookie_and_modals(page)
-                      page.evaluate("window.scrollTo(0, document.body.scrollHeight / 2)")
-                      c = check_boxes_and_radios(page, profile, qa_log)
-                      a = answer_open_questions(page, profile, qa_log)
-                      checked_total += c
-                      answered_total += a
-                      moved, status = click_next_or_submit(page, dry_run)
-                      submit_status = status
-                      if moved:
-                          steps_taken += 1
-                      else:
-                          if status == "submitted" and clicked_survey:
-                              completed.add(clicked_survey)
-                              state["completed_surveys"] = sorted(completed)[-100:]
-                          break
+                          state_key = (normalize_url(page.url), checked_total, answered_total)
+                          if state_key in seen_states:
+                              ok, rescue_note = llm_recovery_action(page, "stagnant_loop", profile, targets, qa_log)
+                              if not ok:
+                                  submit_status = "stagnant_stop"
+                                  break
+                              submit_status = rescue_note
+                              continue
+                          seen_states.add(state_key)
 
-                  page.screenshot(path="artifacts/03_before_submit.png", full_page=False)
+                          moved, status = click_next_or_submit(page, dry_run)
+                          submit_status = status
+                          if moved:
+                              steps_taken += 1
+                          else:
+                              if status == "submitted" and clicked_survey:
+                                  completed.add(normalize_url(clicked_survey))
+                                  state["completed_surveys"] = sorted(completed)[-100:]
+                              if status in ("none", "blocked_missing_required", "submit_error"):
+                                  ok, rescue_note = llm_recovery_action(page, status, profile, targets, qa_log)
+                                  submit_status = rescue_note if ok else status
+                              break
+
+                  try:
+                      page.wait_for_load_state("networkidle", timeout=4000)
+                  except Exception:
+                      pass
+                  page.screenshot(path="artifacts/03_before_submit.png", full_page=True)
                   final_url = page.url
                   final_title = (page.title() or "").strip()
+                  frame_count = len(page.frames)
                   browser.close()
 
               return {
                   "headless_detected": False,
                   "headless_used": headless,
+                  "http_status": status_code,
+                  "frames": frame_count,
                   "initial_title": page_title,
                   "final_title": final_title,
                   "surveys": surveys,
@@ -683,6 +858,7 @@ jobs:
                   "submit_status": submit_status,
                   "final_url": final_url,
                   "qa_log": qa_log,
+                  "diag": diag,
               }
 
           def main():
@@ -705,10 +881,10 @@ jobs:
               error_note = ""
               result = None
               try:
-                  result = run_browser_session(url, profile, state, dry_run, max_steps, headless=True)
+                  result = run_browser_session(url, profile, state, targets, dry_run, max_steps, headless=True)
                   if result.get("headless_detected"):
                       print("Headless detection triggered — retrying with headless=False (Xvfb).")
-                      result = run_browser_session(url, profile, state, dry_run, max_steps, headless=False)
+                      result = run_browser_session(url, profile, state, targets, dry_run, max_steps, headless=False)
               except Exception as exc:
                   error_note = f"{type(exc).__name__}: {exc}"
                   print(traceback.format_exc())
@@ -716,20 +892,25 @@ jobs:
               if not override:
                   state["index"] = (int(state.get("index", 0)) + 1) % len(targets)
               state["last_run"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+              state["last_url"] = result["final_url"] if result else url
+              state["last_status"] = result["submit_status"] if result else "error"
               with open(state_path, "w", encoding="utf-8") as f:
                   json.dump(state, f, indent=2)
 
               if result and not error_note:
                   qa_preview = "\n".join(result["qa_log"][:15]) if result["qa_log"] else "No questions answered."
+                  links_preview = ", ".join(result["surveys"][:4]) if result["surveys"] else "none"
                   mode_label = "Dry Run" if dry_run else "Auto-Submit Enabled"
                   summary = (
                       f"Run Summary ({mode_label})\n"
-                      f"URL: {result['final_url']}\n"
+                      f"URL: {result['final_url']} (HTTP {result['http_status']})\n"
                       f"Title: {result['final_title'] or result['initial_title'] or 'n/a'}\n"
-                      f"Headless: {result['headless_used']}\n"
+                      f"Headless: {result['headless_used']} | Frames: {result['frames']}\n"
                       f"Found: {len(result['surveys'])} survey(s) | Opened: {result['clicked_survey'] or 'none'}\n"
+                      f"Links: {links_preview}\n"
                       f"Steps (Next): {result['steps_taken']} | Submit: {result['submit_status']}\n"
-                      f"Answered: {result['answered_total']} | Checked: {result['checked_total']}\n\n"
+                      f"Answered: {result['answered_total']} | Checked: {result['checked_total']}\n"
+                      f"ConsoleErr: {len(result['diag']['console_errors'])} | NetFail: {len(result['diag']['failed_requests'])}\n\n"
                       f"Answers Log:\n{qa_preview}"
                   )
               else:
