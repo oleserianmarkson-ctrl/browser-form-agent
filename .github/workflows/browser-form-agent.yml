@@ -35,8 +35,10 @@ jobs:
       STATE_FILE: "browser_agent_state.json"
       SIGNUP_CREDENTIALS_JSON: ${{ secrets.SIGNUP_CREDENTIALS_JSON }}
       STORAGE_STATE_JSON: ${{ secrets.STORAGE_STATE_JSON }}
+      GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS || secrets.GEMINI_API_KEY || vars.GEMINI_API_KEYS }}
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-      GROQ_MODEL: "llama-3.3-70b-versatile"
+      GROQ_MODEL: ${{ vars.GROQ_MODEL || 'llama-3.3-70b-versatile' }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       PROFILE_JSON: '{"full_name":"Markson Oleserian","email":"oleserianmarkson@gmail.com","username":"markson_oleserian","phone":"140270919","country_code":"+254","gender":"Male","birth_year":"2004","age":"22","birth_month":"1","birth_day":"1","postal_code":"50203","city":"Kapsokwony","county":"Bungoma","country":"Kenya","education":"Secondary / Form 4 (KCSE 8-4-4)","employment":"Student, Software Developer & Researcher","bio":"I am Markson Oleserian, a 22-year-old software developer from Bungoma County, Kenya. I build assistive apps such as the Blind Academy app to support blind and visually impaired learners. I am also a student researcher with strong interests in medicine and health sciences, as well as history.","interests":["software development","assistive technology","Blind Academy app","medicine and health research","history","finance","agriculture","education"]}'
@@ -88,7 +90,7 @@ jobs:
                   json.dump(data, f, indent=2)
           EOF
 
-      - name: Write browser_agent.py
+      - name: Write & run browser_agent.py
         run: |
           cat <<'EOF' > browser_agent.py
           import datetime
@@ -138,6 +140,37 @@ jobs:
                   return json.loads(raw)
               except Exception:
                   return fallback
+
+          def build_nice_profile(raw_profile):
+              p = dict(raw_profile or {})
+              p.setdefault("full_name", "Markson Oleserian")
+              p.setdefault("email", "oleserianmarkson@gmail.com")
+              p.setdefault("username", "markson_oleserian")
+              p.setdefault("country_code", "+254")
+              p.setdefault("phone", "140270919")
+              p.setdefault("gender", "Male")
+              p.setdefault("birth_year", "2004")
+              p.setdefault("age", "22")
+              p.setdefault("postal_code", "50203")
+              p.setdefault("city", "Kapsokwony")
+              p.setdefault("county", "Bungoma")
+              p.setdefault("country", "Kenya")
+              p.setdefault("education", "Secondary / Form 4 (KCSE 8-4-4)")
+              p.setdefault("employment", "Student, Software Developer & Researcher")
+              interests = p.get("interests") or [
+                  "software development", "assistive technology", "Blind Academy app",
+                  "medicine and health research", "history", "finance", "agriculture", "education"
+              ]
+              p["interests"] = interests
+              p["interests_summary"] = ", ".join(interests[:6])
+              p["full_phone"] = f"{p['country_code']}{p['phone']}"
+              if not p.get("bio"):
+                  p["bio"] = (
+                      f"I am {p['full_name']}, a {p['age']}-year-old student and software developer "
+                      f"from {p['city']}, {p['county']} County, {p['country']}, focused on "
+                      f"{p['interests_summary']}."
+                  )
+              return p
 
           def domain_of(url):
               host = urllib.parse.urlparse(url).netloc.lower()
@@ -203,7 +236,64 @@ jobs:
               write_telegram_status(status)
               return sent_text
 
-          def ask_groq(prompt, system_prompt="You answer survey and profile questions concisely and accurately as the user. Return only the answer text, no quotes or extra commentary."):
+          def get_gemini_keys():
+              raw = os.environ.get("GEMINI_API_KEYS", "").strip()
+              if not raw:
+                  return []
+              if raw.startswith("["):
+                  try:
+                      arr = json.loads(raw)
+                      return [str(k).strip() for k in arr if str(k).strip()]
+                  except Exception:
+                      pass
+              return [k.strip() for k in re.split(r"[,\n]+", raw) if k.strip()]
+
+          def ask_gemini(prompt, system_prompt):
+              keys = get_gemini_keys()
+              if not keys:
+                  return None
+              primary_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+              models = list(dict.fromkeys([primary_model, "gemini-3.5-flash-lite", "gemini-2.5-flash"]))
+              payload = {
+                  "system_instruction": {"parts": [{"text": system_prompt}]},
+                  "contents": [{"parts": [{"text": prompt[:2500]}]}],
+                  "generationConfig": {"temperature": 0.2, "maxOutputTokens": 140},
+              }
+              data = json.dumps(payload).encode("utf-8")
+
+              for key in keys:
+                  for model in models:
+                      url = (
+                          "https://generativelanguage.googleapis.com/v1beta/models/"
+                          f"{urllib.parse.quote(model)}:generateContent"
+                      )
+                      req = urllib.request.Request(
+                          url,
+                          data=data,
+                          headers={
+                              "Content-Type": "application/json",
+                              "x-goog-api-key": key,
+                          },
+                          method="POST",
+                      )
+                      try:
+                          with urllib.request.urlopen(req, timeout=20) as resp:
+                              body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                              parts = body["candidates"][0]["content"]["parts"]
+                              txt = "".join(p.get("text", "") for p in parts).strip()
+                              if txt:
+                                  return txt
+                      except urllib.error.HTTPError as e:
+                          if e.code in (403, 404, 429, 500, 503):
+                              continue
+                          print(f"Gemini HTTP error ({model}): {e.code}")
+                          break
+                      except Exception as e:
+                          print(f"Gemini error ({model}): {e}")
+                          continue
+              return None
+
+          def ask_groq(prompt, system_prompt):
               api_key = os.environ.get("GROQ_API_KEY", "").strip()
               if not api_key:
                   return None
@@ -215,7 +305,7 @@ jobs:
                       {"role": "user", "content": prompt[:2500]},
                   ],
                   "temperature": 0.2,
-                  "max_tokens": 120,
+                  "max_tokens": 140,
               }
               try:
                   req = urllib.request.Request(
@@ -233,6 +323,12 @@ jobs:
                   print(f"Groq API error: {e}")
                   return None
 
+          def ask_llm(prompt, system_prompt="You answer survey and profile questions concisely and accurately as the user. Return only the answer text, no quotes or extra commentary."):
+              ans = ask_gemini(prompt, system_prompt)
+              if ans:
+                  return ans
+              return ask_groq(prompt, system_prompt)
+
           def is_headless_detected(page):
               try:
                   title = (page.title() or "").lower()
@@ -242,7 +338,7 @@ jobs:
               except Exception:
                   return False
 
-          def dismiss_cookie_banner(page):
+          def dismiss_cookie_and_modals(page):
               selectors = [
                   "button:has-text('Accept all')",
                   "button:has-text('Accept')",
@@ -250,25 +346,28 @@ jobs:
                   "button:has-text('Allow all')",
                   "button:has-text('Got it')",
                   "button:has-text('OK')",
+                  "button[aria-label*='close' i]",
+                  "button[aria-label*='dismiss' i]",
                   "[id*='cookie'] button",
                   "[class*='cookie'] button",
                   "[id*='consent'] button",
               ]
+              clicked_any = False
               for sel in selectors:
                   try:
                       loc = page.locator(sel).first
-                      if loc.is_visible(timeout=400):
+                      if loc.is_visible(timeout=350):
                           loc.click(timeout=1200)
-                          page.wait_for_timeout(300)
-                          return True
+                          page.wait_for_timeout(250)
+                          clicked_any = True
                   except Exception:
                       continue
-              return False
+              return clicked_any
 
           def find_creds(creds_map, url):
               dom = domain_of(url)
               host = urllib.parse.urlparse(url).netloc.lower()
-              for key in (host, dom, f"www.{dom}", "triaba.com", "app.survey-pesa.co.ke"):
+              for key in (host, dom, f"www.{dom}"):
                   if key in creds_map and isinstance(creds_map[key], dict):
                       return creds_map[key]
               return {}
@@ -284,8 +383,10 @@ jobs:
                   return False
               if is_info_or_contact_page(page):
                   return False
-              if any(k in url_l for k in ("dashboard", "panel", "surveys", "account", "member", "home")):
-                  return page.locator("input[type='password']").count() == 0
+              if page.locator("input[type='password']").count() > 0:
+                  return False
+              if any(k in url_l for k in ("dashboard", "panel", "surveys", "account", "member", "profile")):
+                  return True
               try:
                   logout_count = page.locator(
                       "a:has-text('Log out'), a:has-text('Logout'), a:has-text('Sign out'), button:has-text('Log out'), button:has-text('Sign out')"
@@ -304,7 +405,7 @@ jobs:
                   parsed = json.loads(storage_raw)
                   if not isinstance(parsed, dict) or ("cookies" not in parsed and "origins" not in parsed):
                       return None, "storage_state:invalid_schema"
-                  state_file_tmp = "artifacts/storage_state.json"
+                  state_file_tmp = "/tmp/storage_state.json"
                   with open(state_file_tmp, "w", encoding="utf-8") as f:
                       json.dump(parsed, f)
                   return state_file_tmp, f"storage_state:loaded(cookies={len(parsed.get('cookies', []))})"
@@ -327,14 +428,13 @@ jobs:
                   try:
                       if page.url != candidate:
                           page.goto(candidate, wait_until="domcontentloaded", timeout=25000)
-                          dismiss_cookie_banner(page)
+                          dismiss_cookie_and_modals(page)
                       if is_logged_in(page):
                           return True, f"session_active:{urllib.parse.urlparse(page.url).path or '/'}"
                       if is_info_or_contact_page(page):
-                          print(f"Skipping non-login info page: {page.url} ({page.title()})")
                           continue
                       email_loc = page.locator(
-                          "input[type='email'], input[name*='email' i], input[id*='email' i], input[name*='user' i], input[type='text']"
+                          "input[type='email'], input[name*='email' i], input[id*='email' i], input[name*='user' i]"
                       ).first
                       pass_loc = page.locator("input[type='password']").first
                       if pass_loc.count() == 0:
@@ -362,9 +462,11 @@ jobs:
               if "email" in q:
                   return str(profile.get("email", "oleserianmarkson@gmail.com"))
               if any(k in q for k in ("phone", "mobile", "whatsapp")):
-                  return str(profile.get("phone", "140270919"))
+                  return str(profile.get("full_phone", "+254140270919"))
               if any(k in q for k in ("full name", "your name")):
                   return str(profile.get("full_name", "Markson Oleserian"))
+              if "username" in q:
+                  return str(profile.get("username", "markson_oleserian"))
               if "gender" in q or "sex" in q:
                   return str(profile.get("gender", "Male"))
               if any(k in q for k in ("city", "town")):
@@ -381,6 +483,8 @@ jobs:
                   return str(profile.get("bio", ""))
               if any(k in q for k in ("education", "school", "level")):
                   return str(profile.get("education", "Secondary / Form 4 (KCSE 8-4-4)"))
+              if any(k in q for k in ("interest", "hobby", "hobbies")):
+                  return str(profile.get("interests_summary", ""))
               if any(k in q for k in ("medicine", "health", "medical", "research")):
                   return "Student researcher interested in medicine, health sciences, and accessible technology."
               if any(k in q for k in ("history", "historical")):
@@ -392,11 +496,11 @@ jobs:
               if any(k in q for k in ("agree", "consent", "confirm", "terms", "privacy")):
                   return "Yes"
 
-              groq_ans = ask_groq(
+              llm_ans = ask_llm(
                   f"User profile: {json.dumps(profile)}\n\nSurvey/form question: {text}\n\nProvide a short, direct, realistic answer."
               )
-              if groq_ans:
-                  return groq_ans
+              if llm_ans:
+                  return llm_ans
               return "Yes"
 
           def score_radio_option(label_text, group_text):
@@ -435,6 +539,7 @@ jobs:
 
           def check_boxes_and_radios(page, profile, qa_log):
               checked = 0
+              has_llm = bool(get_gemini_keys() or os.environ.get("GROQ_API_KEY", "").strip())
 
               checkboxes = page.locator("input[type='checkbox']")
               for i in range(min(checkboxes.count(), 50)):
@@ -476,8 +581,8 @@ jobs:
                           if sc > best_score:
                               best_score = sc
                               best_idx = idx
-                      if best_score < 80 and os.environ.get("GROQ_API_KEY", "").strip() and labels:
-                          pick = ask_groq(
+                      if best_score < 80 and has_llm and labels:
+                          pick = ask_llm(
                               f"Profile: {json.dumps(profile)}\nGroup: {name}\nOptions: {labels}\nReply with ONLY the exact option number (0 to {len(labels)-1})."
                           )
                           if pick and pick.strip().isdigit():
@@ -552,6 +657,29 @@ jobs:
                       continue
               return answered
 
+          def missing_required_fields(page):
+              missing = 0
+              req_inputs = page.locator("input[required], select[required], textarea[required]")
+              for i in range(min(req_inputs.count(), 40)):
+                  el = req_inputs.nth(i)
+                  try:
+                      if not el.is_visible(timeout=250):
+                          continue
+                      tag = (el.evaluate("e => e.tagName.toLowerCase()") or "")
+                      itype = (el.get_attribute("type") or "").lower()
+                      if itype in ("checkbox", "radio"):
+                          if not el.is_checked():
+                              missing += 1
+                      elif tag == "select":
+                          if not (el.input_value() or "").strip():
+                              missing += 1
+                      else:
+                          if not (el.input_value() or "").strip():
+                              missing += 1
+                  except Exception:
+                      continue
+              return missing
+
           def discover_surveys(page):
               links = []
               try:
@@ -576,6 +704,7 @@ jobs:
                   "button:has-text('Next')",
                   "input[type='button'][value*='Next' i]",
                   "button:has-text('Continue')",
+                  "button:has-text('Save & Continue')",
                   "a:has-text('Next')",
                   "a:has-text('Continue')",
               ]
@@ -589,11 +718,15 @@ jobs:
                   except Exception:
                       continue
 
-              submit_btn = page.locator("button[type='submit'], input[type='submit'], button:has-text('Submit'), button:has-text('Finish')").first
+              submit_btn = page.locator(
+                  "button[type='submit'], input[type='submit'], button:has-text('Submit'), button:has-text('Finish'), button:has-text('Save Profile')"
+              ).first
               if submit_btn.count() > 0 and submit_btn.is_visible():
                   page.screenshot(path="artifacts/03_before_submit.png", full_page=False)
                   if dry_run:
                       return False, "submit_dry_run"
+                  if missing_required_fields(page) > 0:
+                      return False, "blocked_missing_required"
                   try:
                       submit_btn.click(timeout=4000)
                       page.wait_for_timeout(2500)
@@ -616,7 +749,7 @@ jobs:
                   context = browser.new_context(**context_kwargs)
                   page = context.new_page()
                   page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                  dismiss_cookie_banner(page)
+                  dismiss_cookie_and_modals(page)
                   page.screenshot(path="artifacts/01_loaded.png", full_page=False)
 
                   detected = is_headless_detected(page)
@@ -626,7 +759,7 @@ jobs:
 
                   page_title = (page.title() or "").strip()
                   logged_in_flag, nav_note = attempt_login(page, creds, url)
-                  dismiss_cookie_banner(page)
+                  dismiss_cookie_and_modals(page)
 
                   surveys = []
                   clicked_survey = None
@@ -643,12 +776,14 @@ jobs:
                       if next_survey and next_survey != page.url:
                           try:
                               page.goto(next_survey, wait_until="domcontentloaded", timeout=25000)
-                              dismiss_cookie_banner(page)
+                              dismiss_cookie_and_modals(page)
                               clicked_survey = next_survey
                           except Exception:
                               pass
 
                       for _ in range(max_steps):
+                          dismiss_cookie_and_modals(page)
+                          page.evaluate("window.scrollTo(0, document.body.scrollHeight / 2)")
                           c = check_boxes_and_radios(page, profile, qa_log)
                           a = answer_open_questions(page, profile, qa_log)
                           checked_total += c
@@ -657,7 +792,6 @@ jobs:
                           submit_status = status
                           if moved:
                               steps_taken += 1
-                              dismiss_cookie_banner(page)
                           else:
                               if status == "submitted" and clicked_survey:
                                   completed.add(clicked_survey)
@@ -702,7 +836,7 @@ jobs:
               dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
               max_steps = max(1, int(os.environ.get("MAX_STEPS", "10") or "10"))
               creds_map = load_json_env("SIGNUP_CREDENTIALS_JSON", {})
-              profile = load_json_env("PROFILE_JSON", {})
+              profile = build_nice_profile(load_json_env("PROFILE_JSON", {}))
 
               url = override or targets[int(state.get("index", 0)) % len(targets)]
               creds = find_creds(creds_map, url)
@@ -726,7 +860,7 @@ jobs:
 
               if result and not error_note:
                   qa_preview = "\n".join(result["qa_log"][:15]) if result["qa_log"] else "No questions answered."
-                  mode_label = "Dry Run" if dry_run else "Live Submitted"
+                  mode_label = "Dry Run" if dry_run else "Auto-Submit Enabled"
                   summary = (
                       f"Run Summary ({mode_label})\n"
                       f"URL: {result['final_url']}\n"
@@ -811,6 +945,6 @@ jobs:
           git add "${STATE_FILE}"
           if ! git diff --cached --quiet; then
             git commit -m "chore: update browser agent state [skip ci]"
-            git pull --rebase || true
+            git pull --rebase --autostash || true
             git push
           fi
